@@ -88,8 +88,27 @@ worst_of() {
 run_playwright_engine() {
   local mode="$1" scope="$2"
   local e2e_path; e2e_path="$(cfg_get e2e.path .)"
+  local here; here="$(dirname "${BASH_SOURCE[0]}")"
   local cmd
   if [ "$mode" = ticket ]; then
+    # PRE-FLIGHT: IS THERE ANYTHING TO RUN? Opted into by declaring e2e.specDir — i.e. "this project's
+    # ticket specs are named by ticket ID" (a project matching tickets via linkedTicket: data files,
+    # contract §2's other route, leaves it unset and is unaffected). Without this, "no spec for the
+    # ticket" was only noticed afterwards by scanning output, and a suite whose login/setup projects
+    # run as dependencies still ran those, exited non-zero, printed no zero-tests phrase, and recorded
+    # FAIL for a ticket of which no case ran. Missing spec = missing prerequisite = BLOCKED, decided
+    # before a browser starts.
+    if [ -n "$(cfg_get e2e.specDir)" ]; then
+      local spec_out spec_rc
+      spec_out="$(python3 "$here/check_ticket_spec.py" "$scope" 2>&1)"; spec_rc=$?
+      if [ "$spec_rc" -ne 0 ]; then
+        PW_VERDICT=BLOCKED
+        local why; why="$(printf '%s\n' "$spec_out" | sed -n 's/^DETAIL=//p' | tail -1)"
+        PW_DETAIL="spec check: ${why:-check_ticket_spec.py exited $spec_rc} — Playwright not run"
+        echo "$spec_out" >&2
+        return 0
+      fi
+    fi
     local template; template="$(cfg_get e2e.ticketCommand)"
     cmd="${template//\{ticketId\}/$scope}"
   else
@@ -99,7 +118,33 @@ run_playwright_engine() {
     echo "run-qa-workflow: qa.config.yaml has no e2e.$([ "$mode" = ticket ] && echo ticketCommand || echo regressionCommand)." >&2
     exit 2
   fi
-  local out; out="$(cd "$root/$e2e_path" && bash -c "$cmd" 2>&1)"; local rc=$?
+  # PER-CASE RESULTS (opt-in, ticket runs only: e2e.caseResults: true). The project's own reporter
+  # writes results/<CASE-ID>.json + proof in contract §4's layout when these variables are set; the
+  # verdict then comes from the cases themselves via the same aggregate-e2e-results.py the agent-driven
+  # engine already uses, instead of from one exit code. Stale playwright-engine case files are cleared
+  # first so a previous run can never vouch for this one; other engines' files are left alone.
+  local case_results=false results_dir=""
+  if [ "$mode" = ticket ] && [ "$(cfg_get e2e.caseResults false)" = true ]; then
+    case_results=true
+    results_dir="$root/$E2E_EVIDENCE/results"
+    mkdir -p "$results_dir"
+    RESULTS_DIR="$results_dir" python3 - <<'CLEAR'
+import json, os, pathlib
+for f in pathlib.Path(os.environ["RESULTS_DIR"]).glob("*.json"):
+    try:
+        if json.loads(f.read_text(encoding="utf-8")).get("engine") == "playwright":
+            f.unlink()
+    except (OSError, ValueError):
+        pass
+CLEAR
+  fi
+
+  local out rc
+  if $case_results; then
+    out="$(cd "$root/$e2e_path" && QA_CASE_RESULTS_DIR="$results_dir" QA_SCOPE="$scope" QA_REPO_ROOT="$root" bash -c "$cmd" 2>&1)"; rc=$?
+  else
+    out="$(cd "$root/$e2e_path" && bash -c "$cmd" 2>&1)"; rc=$?
+  fi
   PW_VERDICT="$(verdict_from_rc "$rc")"
 
   # ZERO TESTS EXECUTED IS NEITHER A PASS NOR A FAIL — IT IS BLOCKED, and the runner's own exit code
@@ -127,6 +172,42 @@ zero-test run has verified nothing and must never be recorded as a pass OR a fai
   esac
 
   PW_DETAIL="$(printf '%s' "$out" | tail -1 | cut -c1-200)"
+
+  if $case_results; then
+    local cases_file="$root/$E2E_EVIDENCE/.cases-playwright.json" agg_out agg_rc agg_verdict agg_detail
+    agg_out="$(python3 "$here/aggregate-e2e-results.py" "$root/$E2E_EVIDENCE" playwright --emit-cases "$cases_file" 2>&1)"
+    agg_rc=$?
+    if [ "$agg_rc" -ne 0 ]; then
+      echo "run-qa-workflow: aggregate-e2e-results.py could not aggregate the playwright engine:" >&2
+      echo "$agg_out" >&2
+      exit 2
+    fi
+    agg_verdict="$(printf '%s\n' "$agg_out" | sed -n 's/^VERDICT=//p')"
+    agg_detail="$(printf '%s\n' "$agg_out" | sed -n 's/^DETAIL=//p')"
+    E2E_CASE_FILES+=("$cases_file")
+    # An engine that wrote NO case results never got going — a package manager refused to run, the
+    # config failed to load, a browser was missing. "No case results found" is true but sends the
+    # reader looking for a missing spec or reporter; the real cause is in the command's own output,
+    # almost always its first line. Name it, so BLOCKED says why without anyone re-running anything.
+    if ! grep -q '"id"' "$cases_file" 2>/dev/null; then
+      local first_line
+      first_line="$(printf '%s\n' "$out" | sed 's/\x1b\[[0-9;]*m//g' | sed -n '/[^[:space:]]/{p;q}' | cut -c1-160)"
+      agg_detail="${agg_detail:-no case results}; the engine wrote no case results — runner exited $rc: ${first_line:-(no output)}"
+    fi
+    # The cases are authoritative about the cases; the exit code still speaks for everything else.
+    # Every in-scope case passing while the runner exited non-zero means something OUTSIDE the
+    # recorded cases failed (a setup project, a reporter, a worker) — not a pass, and not a defect in
+    # the feature either: BLOCKED, with the exit code named so nobody has to rediscover it.
+    case "${agg_verdict:-BLOCKED}" in
+      FAIL)    PW_VERDICT=FAIL ;;
+      BLOCKED) PW_VERDICT=BLOCKED ;;
+      PASS)
+        if [ "$rc" -eq 0 ]; then PW_VERDICT=PASS
+        else PW_VERDICT=BLOCKED; agg_detail="$agg_detail; runner exited $rc outside any recorded case"; fi ;;
+      *)       PW_VERDICT=BLOCKED ;;
+    esac
+    PW_DETAIL="${agg_detail:-aggregator produced no detail}"
+  fi
 }
 
 run_e2e_stage() {
