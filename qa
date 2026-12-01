@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# qa — short commands for the QA workflow. A thin launcher only: every verdict, exit code and record
+# comes from the scripts it calls, unchanged, so nothing here can turn a FAIL or BLOCKED into a pass.
+#
+#   qa ticket <TICKET-ID>                    test one ticket (harness + test depth + E2E)
+#   qa regression [scope]                    full regression (default scope: full)
+#   qa verify <TICKET-ID|scope> <PASS|FAIL|BLOCKED> <reviewer> [notes]
+#                                            record the independent reviewer's verdict
+#   qa check                                 validate qa.config.yaml and every saved result
+#   qa floor                                 run only the harness gate floor
+#   qa selftest                              prove the gates and the test-depth runner can fail
+#
+# `qa verify` finds the result file for you: it looks for <evidence.root>/ticket/<id>/result.json,
+# then <evidence.root>/regression/<id>/result.json. A full path to a result.json also works.
+set -uo pipefail
+
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$root" || { echo "qa: could not enter the repo root." >&2; exit 2; }
+wf="tools/qa-workflow/run-qa-workflow.sh"
+
+usage() {
+  sed -n '5,11p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  ticket)
+    [ -n "${1:-}" ] || { echo "usage: qa ticket <TICKET-ID>" >&2; exit 2; }
+    exec bash "$wf" ticket "$1"
+    ;;
+  regression)
+    exec bash "$wf" regression "${1:-full}"
+    ;;
+  verify)
+    target="${1:-}"; verdict="${2:-}"; reviewer="${3:-}"; notes="${4:-}"
+    [ -n "$target" ] && [ -n "$verdict" ] && [ -n "$reviewer" ] || {
+      echo "usage: qa verify <TICKET-ID|scope|path/to/result.json> <PASS|FAIL|BLOCKED> <reviewer> [notes]" >&2
+      exit 2
+    }
+    if [ -f "$target" ]; then
+      path="$target"
+    else
+      ev="$(sed -n 's/^evidence\.root:[[:space:]]*//p' qa.config.yaml 2>/dev/null | tr -d '\r' | tail -1)"
+      ev="${ev:-reports/qa-workflow}"
+      path=""
+      for kind in ticket regression; do
+        [ -f "$ev/$kind/$target/result.json" ] && { path="$ev/$kind/$target/result.json"; break; }
+      done
+      [ -n "$path" ] || {
+        echo "qa: no result.json for '$target' under $ev/ticket/ or $ev/regression/ — run 'qa ticket $target' first." >&2
+        exit 2
+      }
+    fi
+    exec bash "$wf" verify "$path" "$verdict" "$reviewer" "$notes"
+    ;;
+  check)
+    python3 tools/qa-workflow/check_qa_config.py; a=$?
+    python3 tools/qa-workflow/check_result_contract.py; b=$?
+    # Worst of the two, so a could-not-run (2/3) is never masked by the other's pass.
+    [ "$a" -ge "$b" ] && exit "$a" || exit "$b"
+    ;;
+  floor)
+    # The same gate floor a ticket/regression run uses: qa.config.yaml's harness.runCommand, read the
+    # same way and judged by the same contract (0 = PASS, 1 = FAIL, anything else = BLOCKED).
+    floor_cmd="$(sed -n 's/^harness\.runCommand:[[:space:]]*//p' qa.config.yaml 2>/dev/null | tr -d '\r' | tail -1)"
+    [ -n "$floor_cmd" ] || { echo "qa floor: qa.config.yaml has no harness.runCommand." >&2; exit 2; }
+    bash -c "$floor_cmd"; rc=$?
+    case "$rc" in 0) v=PASS ;; 1) v=FAIL ;; *) v=BLOCKED ;; esac
+    echo "qa floor: $v (exit $rc)"
+    exit "$rc"
+    ;;
+  selftest)
+    # Run every self-test suite that is installed. A project that adopted only the QA-workflow layer
+    # has no tools/gates/check_gates_test.py; that is reported as skipped, never as a pass for it.
+    rc=0; ran=0
+    for suite in tools/gates/check_gates_test.py tools/qa-workflow/test_depth_test.py tools/qa-workflow/ac_coverage_test.py; do
+      if [ -f "$suite" ]; then
+        python3 "$suite"; r=$?; ran=$((ran + 1))
+        [ "$r" -gt "$rc" ] && rc=$r
+      else
+        echo "qa selftest: $suite not installed here — skipped (not counted as a pass)"
+      fi
+    done
+    [ "$ran" -gt 0 ] || { echo "qa selftest: no self-test suite installed — nothing was proven." >&2; exit 2; }
+    exit "$rc"
+    ;;
+  ''|-h|--help|help)
+    usage
+    ;;
+  *)
+    echo "qa: unknown command '$cmd'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

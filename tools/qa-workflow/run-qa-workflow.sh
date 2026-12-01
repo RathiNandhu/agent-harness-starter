@@ -23,7 +23,7 @@ cd "$root" || { echo "run-qa-workflow: could not enter the repo root." >&2; exit
 config="$root/qa.config.yaml"
 if [ ! -f "$config" ]; then
   echo "run-qa-workflow: $config does not exist." >&2
-  echo "                 Copy examples/qa.config.example.yaml here and fill it in." >&2
+  echo "                 Copy qa-workflow-framework/examples/qa.config.example.yaml here and fill it in." >&2
   exit 2
 fi
 
@@ -58,15 +58,54 @@ verdict_from_rc() {
 }
 
 run_harness_stage() {
+  local mode="$1" scope="$2"
   local cmd; cmd="$(cfg_get harness.runCommand)"
   if [ -z "$cmd" ]; then
     echo "run-qa-workflow: qa.config.yaml has no harness.runCommand." >&2
     exit 2
   fi
   local out; out="$(bash -c "$cmd" 2>&1)"; local rc=$?
-  HARNESS_VERDICT="$(verdict_from_rc "$rc")"
-  HARNESS_EVIDENCE="tools/qa/evidence/latest.md"
-  HARNESS_DETAIL="$(printf '%s' "$out" | tail -1 | cut -c1-200)"
+  local floor_verdict; floor_verdict="$(verdict_from_rc "$rc")"
+  local floor_detail; floor_detail="$(printf '%s' "$out" | tail -1 | cut -c1-200)"
+
+  # The floor's full output is the evidence for its verdict: written next to this run's result.json,
+  # every run, so evidencePath always names a file that exists and was produced by THIS run.
+  local ev_root; ev_root="$(cfg_get evidence.root reports/qa-workflow)"
+  local floor_dir="$ev_root/$mode/$scope"
+  mkdir -p "$root/$floor_dir"
+  HARNESS_EVIDENCE="$floor_dir/harness-floor.log"
+  {
+    echo "harness floor — $mode $scope"
+    echo "generatedAt: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "commit: $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    echo "command: $cmd"
+    echo "exitCode: $rc"
+    echo "verdict: $floor_verdict"
+    echo "----- output -----"
+    printf '%s\n' "$out"
+  } > "$root/$HARNESS_EVIDENCE"
+
+  # TEST DEPTH — mutation, property-based and fault-injection testing (run_test_depth.py). The floor
+  # above proves the process is intact; this proves the product's tests can tell right code from wrong
+  # code. It lives here rather than in tools/gates/ because a mutation run takes minutes and every
+  # tools/gates/check_*.py also runs on every commit. Its verdict folds into the harness stage, worst-of,
+  # and its per-control records land in result.json as stages.harness.controls.
+  local depth_dir="$ev_root/$mode/$scope/test-depth"
+  local here; here="$(dirname "${BASH_SOURCE[0]}")"
+  echo "run-qa-workflow: harness floor $floor_verdict — running test depth (mutation, property-based, fault injection)..."
+  local depth_out depth_rc
+  depth_out="$(python3 "$here/run_test_depth.py" "$mode" "$scope" --out "$depth_dir" 2>&1)"; depth_rc=$?
+  printf '%s\n' "$depth_out" | grep -v -e '^VERDICT=' -e '^DETAIL='
+  local depth_verdict depth_detail
+  depth_verdict="$(printf '%s\n' "$depth_out" | sed -n 's/^VERDICT=//p' | tail -1)"
+  depth_detail="$(printf '%s\n' "$depth_out" | sed -n 's/^DETAIL=//p' | tail -1)"
+  # No VERDICT line means the runner itself crashed — a could-not-run, never a pass.
+  [ -n "$depth_verdict" ] || { depth_verdict=BLOCKED; depth_detail="run_test_depth.py exited $depth_rc with no verdict"; }
+  HARNESS_CONTROLS_FILE="$root/$depth_dir/test-depth.json"
+  [ -f "$HARNESS_CONTROLS_FILE" ] || HARNESS_CONTROLS_FILE=""
+
+  HARNESS_VERDICT="$(worst_of "$floor_verdict" "$depth_verdict")"
+  HARNESS_DETAIL="floor: $floor_verdict ($floor_detail); test depth: $depth_verdict ($depth_detail)"
 }
 
 # worst-of, same ordering every other rollup in this kit uses (FAIL > BLOCKED > PENDING > PASS,
@@ -128,6 +167,8 @@ run_playwright_engine() {
     case_results=true
     results_dir="$root/$E2E_EVIDENCE/results"
     mkdir -p "$results_dir"
+    # The acceptance-criteria join's inputs and outputs from an earlier run must not vouch for this one.
+    rm -f "$root/$E2E_EVIDENCE/acceptance-criteria.json" "$root/$E2E_EVIDENCE/ac-coverage.json" "$root/$E2E_EVIDENCE/ac-coverage.md"
     RESULTS_DIR="$results_dir" python3 - <<'CLEAR'
 import json, os, pathlib
 for f in pathlib.Path(os.environ["RESULTS_DIR"]).glob("*.json"):
@@ -207,6 +248,20 @@ zero-test run has verified nothing and must never be recorded as a pass OR a fai
       *)       PW_VERDICT=BLOCKED ;;
     esac
     PW_DETAIL="${agg_detail:-aggregator produced no detail}"
+
+    # ACCEPTANCE CRITERIA (opt-in: e2e.acceptanceCriteria: true). Judge the ticket against its criteria,
+    # not just against whichever cases exist: every criterion needs a passing check WITH proof, and one
+    # with no check (or a manual one) keeps the ticket from PASS. Worst-of with the case verdict, so a
+    # failing case can never be hidden by the join, and the join can never lift a case FAIL.
+    if [ "$mode" = ticket ] && [ "$(cfg_get e2e.acceptanceCriteria false)" = true ]; then
+      local ac_out ac_verdict ac_detail
+      ac_out="$(cd "$root" && python3 "$here/ac_coverage.py" "$scope" "$root/$E2E_EVIDENCE" 2>&1)"
+      ac_verdict="$(printf '%s\n' "$ac_out" | sed -n 's/^VERDICT=//p' | tail -1)"
+      ac_detail="$(printf '%s\n' "$ac_out" | sed -n 's/^DETAIL=//p' | tail -1)"
+      [ -n "$ac_verdict" ] || { ac_verdict=BLOCKED; ac_detail="ac_coverage.py reached no verdict: $(printf '%s' "$ac_out" | tail -1 | cut -c1-160)"; }
+      PW_VERDICT="$(worst_of "$PW_VERDICT" "$ac_verdict")"
+      PW_DETAIL="acceptance criteria: $ac_detail (see ac-coverage.md); checks: $PW_DETAIL"
+    fi
   fi
 }
 
@@ -282,6 +337,7 @@ write_result() {
   HARNESS_VERDICT="$HARNESS_VERDICT" HARNESS_EVIDENCE="$HARNESS_EVIDENCE" HARNESS_DETAIL="$HARNESS_DETAIL" \
   E2E_VERDICT="$E2E_VERDICT" E2E_EVIDENCE="$E2E_EVIDENCE" E2E_DETAIL="$E2E_DETAIL" \
   E2E_CASE_FILES="$case_files_joined" \
+  HARNESS_CONTROLS_FILE="${HARNESS_CONTROLS_FILE:-}" \
   OUT_PATH="$out_path" \
   python3 - <<'PY'
 import json, os, datetime
@@ -298,6 +354,16 @@ def load_cases() -> list:
         except (OSError, json.JSONDecodeError):
             continue
     return merged
+
+def load_controls() -> list:
+    p = Path(os.environ.get("HARNESS_CONTROLS_FILE", "") or "/nonexistent")
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return data if isinstance(data, list) else []
 
 def rollup(*verdicts):
     order = {"FAIL": 3, "BLOCKED": 2, "PENDING": 1, "PASS": 0}
@@ -319,6 +385,7 @@ result = {
             "verdict": os.environ["HARNESS_VERDICT"],
             "evidencePath": os.environ["HARNESS_EVIDENCE"],
             "detail": os.environ.get("HARNESS_DETAIL", ""),
+            **({"controls": load_controls()} if load_controls() else {}),
         },
         "e2e": (lambda cases: {
             "verdict": os.environ["E2E_VERDICT"],
@@ -417,13 +484,13 @@ case "$mode" in
   ticket)
     ticket="${2:-}"
     [ -n "$ticket" ] || { echo "usage: run-qa-workflow.sh ticket <TICKET-ID>" >&2; exit 2; }
-    run_harness_stage
+    run_harness_stage ticket "$ticket"
     run_e2e_stage ticket "$ticket"
     write_result ticket "$ticket" || exit 1
     ;;
   regression)
     scope="${2:-full}"
-    run_harness_stage
+    run_harness_stage regression "$scope"
     run_e2e_stage regression "$scope"
     write_result regression "$scope" || exit 1
     ;;
