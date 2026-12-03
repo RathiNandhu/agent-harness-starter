@@ -30,7 +30,11 @@ from check_mutation_applicability import (  # noqa: E402
 )
 
 # Not code under test: Storybook stories and type declarations hold no logic a test could verify.
-NOT_CODE_SUFFIXES = (".stories.ts", ".stories.tsx", ".stories.js", ".stories.jsx", ".d.ts")
+NOT_CODE_SUFFIXES = (
+    ".stories.ts", ".stories.tsx", ".stories.js", ".stories.jsx", ".d.ts",
+    # Dart code generators' output (json_serializable, freezed, mockito): written by a tool, not a person.
+    ".g.dart", ".freezed.dart", ".mocks.dart",
+)
 
 
 def git(root: Path, *args: str) -> subprocess.CompletedProcess:

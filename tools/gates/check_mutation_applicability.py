@@ -99,6 +99,8 @@ SOURCE_EXTENSIONS = {
     # it; leaving them out made a Vue repo look like it had almost no source, and made a ticket that
     # changed only components "change no source" — a silent NOT APPLICABLE. Found on a real Vue adoption.
     ".vue", ".svelte",
+    # Flutter / Dart. Without it a mobile repository has "no code": every commit is skipped.
+    ".dart",
 }
 # Suffix and prefix test-file conventions across the languages SOURCE_EXTENSIONS covers, so a
 # project whose only code is test files in Python, Java, Go, Kotlin, Ruby or PHP is not mistaken for
@@ -109,7 +111,7 @@ TEST_SUFFIXES = (
     ".test.js", ".spec.js", ".test.jsx", ".spec.jsx", ".d.ts",
     "_test.py", "_test.go", "_test.rs",
     "Test.java", "Tests.java", "Test.kt", "Tests.kt",
-    "_spec.rb", "Test.php",
+    "_spec.rb", "Test.php", "_test.dart",
 ) + tuple(_SETTINGS.get("testSuffixes", []))
 # Prefix convention (pytest's default): test_foo.py has no matching SUFFIX, only a prefix.
 TEST_PREFIXES = ("test_",) + tuple(_SETTINGS.get("testPrefixes", []))
