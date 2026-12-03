@@ -1,82 +1,44 @@
 #!/usr/bin/env bash
-# Run the fast gates before a commit is created.
+# Pre-commit: if the commit changes code, run mutation + property-based + fault-injection tests on the
+# exact staged content, write evidence, and refuse the commit unless every control passes. A commit
+# that changes no code is skipped — and recorded as skipped, not passed.
 #
-# WHAT THIS IS NOT, said first because it is the part people get wrong: **a hook is a convenience,
-# not a control.** `--no-verify` skips it and every developer has that flag. It is not a substitute
-# for branch protection, and installing it does not close that gap. It catches the honest mistake on
-# your machine, where it is cheapest to fix. It stops nothing determined.
+# All of the logic is in tools/harness/precommit.py; this file only finds it and runs it.
+#
+# WHAT THIS IS NOT: **a hook is a convenience, not a control.** `git commit --no-verify` skips it and
+# every developer has that flag. Only CI plus branch protection enforce (.github/workflows/harness.yml).
 #
 # INSTALL (opt-in, one line, per clone):   git config core.hooksPath .githooks
 # UNINSTALL:                               git config --unset core.hooksPath
-# SKIP ONCE (fine on your own branch):     git commit --no-verify
-#
-# GATES ARE DISCOVERED, not listed: every `tools/gates/check_*.py` that is not a `*_test.py` runs.
-# A new gate joins the moment it lands, so nobody has to remember to add it here.
-#
-# BUT DISCOVERY ALONE IS NOT ENOUGH, and this is the subtle part. Discovery cannot tell "this gate
-# does not exist" from "this gate was deleted" — and a hook that reports success because it found
-# nothing to run is the same defect as a report that records NOT RUN as measured. So
-# `tools/gates/expected-gates.txt` lists the gates that MUST be present, and a listed gate missing
-# from the checkout blocks the commit.
+# SKIP, RECORDED (merge/rebase commits):   HARNESS_SKIP=1 git commit ...
 set -uo pipefail
 
-root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-# A could-not-run must never be a silent pass — exit 0 here would let the commit through with NO gate
-# having run. Block instead, matching the interpreter guard below.
-cd "$root" || { echo "pre-commit: could not enter the repo root, so no gate could run." >&2; exit 1; }
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo "pre-commit: not inside a git repository, so the harness could not run. Not a pass." >&2
+  exit 2
+}
 
-# NOT `command -v python3` — on stock Windows that resolves to the App Execution Alias stub,
-# which is present on PATH but exits nonzero with a Microsoft Store prompt instead of running
-# anything. `command -v` would call that "found" and let every gate below misreport a real
-# missing-interpreter as a VIOLATED finding instead of the CANNOT_RUN it actually is.
-if ! python3 -c "" >/dev/null 2>&1; then
-  echo "pre-commit: python3 not found or not runnable, so no gate could run." >&2
-  echo "            This is a COULD-NOT-RUN, not a pass." >&2
-  exit 1
+# Where the harness lives: vendored in this repository, or a standalone kit named by HARNESS_HOME, or
+# the `harness` launcher on PATH (which sets HARNESS_HOME itself).
+if [ -f "$root/tools/harness/precommit.py" ]; then
+  script="$root/tools/harness/precommit.py"
+elif [ -n "${HARNESS_HOME:-}" ] && [ -f "$HARNESS_HOME/tools/harness/precommit.py" ]; then
+  script="$HARNESS_HOME/tools/harness/precommit.py"
+  export QA_PROJECT_ROOT="$root" HARNESS_PROJECT_ROOT="$root"
+elif command -v harness >/dev/null 2>&1; then
+  exec harness check
+else
+  echo "pre-commit: BLOCKED — the harness was not found (no tools/harness/ here, HARNESS_HOME unset," >&2
+  echo "            and no 'harness' on PATH). A check that did not run is never a pass." >&2
+  exit 2
 fi
 
-failed=0
-
-# The register of gates that must exist. A name here and absent from the checkout is a could-not-run.
-if [ -f tools/gates/expected-gates.txt ]; then
-  while IFS= read -r name; do
-    # Strip a trailing CR: a checkout with CRLF line endings (the common Windows default) leaves one
-    # on every line `read` sees, so `name` becomes "check_decisions.py\r" — a path that never matches
-    # a real file, and every gate is misreported as missing on every single commit.
-    name="${name%$'\r'}"
-    case "$name" in ''|\#*) continue ;; esac
-    if [ ! -f "tools/gates/$name" ]; then
-      echo "pre-commit: BLOCKED — tools/gates/$name is listed in expected-gates.txt and missing." >&2
-      echo "            A gate that did not run is never a pass. Restore it, or remove its row and" >&2
-      echo "            say why in the same change." >&2
-      failed=1
-    fi
-  done < tools/gates/expected-gates.txt
-fi
-
-shopt -s nullglob
-for gate in tools/gates/check_*.py; do
-  case "$gate" in *_test.py) continue ;; esac
-  # Capture rc from the command directly. `if ! cmd; then rc=$?` would read 0, because the `!`
-  # the `if` consumed already inverted the status — so every failure printed "(exit 0)", erasing
-  # the very VIOLATED-vs-CANNOT_RUN distinction (1 vs 2) the message exists to surface.
-  out="$(python3 "$gate" 2>&1)"
-  rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "" >&2
-    echo "pre-commit: FAILED — $gate (exit $rc)" >&2
-    echo "$out" | sed 's/^/            /' >&2
-    failed=1
+# NOT `command -v python3`: on stock Windows that finds the App Execution Alias stub, which is on PATH
+# but only opens the Microsoft Store. Ask each candidate to actually run something.
+for py in python3 python py; do
+  if "$py" -c "" >/dev/null 2>&1; then
+    exec "$py" "$script"
   fi
 done
-
-if [ "$failed" -ne 0 ]; then
-  cat >&2 <<'MSG'
-
-Commit refused. Fix the code — do not weaken a gate to get past this, and do not reach
-for --no-verify to make a real failure go away. If the gate itself is wrong, that is a
-finding worth its own change.
-MSG
-  exit 1
-fi
-exit 0
+echo "pre-commit: BLOCKED — no runnable Python found, so the harness could not run. Not a pass." >&2
+exit 2

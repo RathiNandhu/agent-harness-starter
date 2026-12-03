@@ -185,10 +185,20 @@ def source_files() -> list[str]:
     return sorted(out)
 
 
-def content_config_match() -> str | None:
+def mutation_config(root: Path | None = None) -> str | None:
+    """The mutation tooling found under `root` (default: the repository), or None when the metric is
+    unobtainable. The pre-commit harness calls this on the STAGED snapshot as its mutation preflight."""
+    root = root or ROOT
+    for c in CONFIG_CANDIDATES:
+        if (root / c).is_file():
+            return c
+    return content_config_match(root)
+
+
+def content_config_match(root: Path | None = None) -> str | None:
     """A build file present AND declaring its mutation plugin — see CONTENT_CONFIG_CANDIDATES."""
     for name, marker in CONTENT_CONFIG_CANDIDATES.items():
-        f = ROOT / name
+        f = (root or ROOT) / name
         if not f.is_file():
             continue
         try:
@@ -218,11 +228,8 @@ def main() -> int:
             ),
         )
 
-    found = [c for c in CONFIG_CANDIDATES if (ROOT / c).is_file()]
-    if not found:
-        content_match = content_config_match()
-        if content_match:
-            found = [content_match]
+    tooling = mutation_config()
+    found = [tooling] if tooling else []
     if not found:
         shown = "\n".join(f"      {s}" for s in sources[:8])
         more = f"\n      … and {len(sources) - 8} more" if len(sources) > 8 else ""
@@ -235,8 +242,7 @@ def main() -> int:
                 f"      Looked for any of: {', '.join(CONFIG_CANDIDATES)}\n\n"
                 "      Nothing here has been measured by the metric that distinguishes a test which\n"
                 "      VERIFIES from a test which merely EXECUTES — and until now nothing said so.\n\n"
-                "      Fix by configuring a mutation tool for your language, or by recording a decision\n"
-                "      that it will not be configured and why (see docs/DECISIONS.md).\n"
+                "      Fix by configuring a mutation tool for your language.\n"
                 "      Do NOT silence this by deleting the check, narrowing SOURCE_EXTENSIONS to match\n"
                 "      nothing, or adding a config that yields no score — each converts a real gap into\n"
                 "      a false green, which is the failure this whole harness exists to prevent."

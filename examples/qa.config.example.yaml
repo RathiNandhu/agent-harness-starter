@@ -1,72 +1,59 @@
-# qa.config.yaml — the ONE project-specific file this kit reads.
+# qa.config.yaml — what the pre-commit harness runs for THIS project.
 #
-# Deliberately flat, dotted keys, one `key: value` per line. See qa.config.schema.json for what each
-# key means and which are required. This example describes a fictional project — copy it to your
-# project's repo root as `qa.config.yaml` and replace every value.
+# Copy to the project root as qa.config.yaml (`harness init` does it) and fill in every command.
+# Deliberately flat `dotted.key: value` text, one per line — not nested YAML — so it needs no library
+# to read. See qa.config.schema.json for what each key means.
+#
+# Every command runs through bash, from the root of a SNAPSHOT of the staged tree (not your working
+# tree), with these set:
+#   HARNESS_HOME          the kit folder — call kit scripts as "$HARNESS_HOME/tools/harness/..."
+#   HARNESS_PROJECT_ROOT  the snapshot being tested
+# A control with no command is BLOCKED on any commit that changes code. BLOCKED is not a pass.
 
-project.name: acme-storefront-web
+project.name: my-project
 project.techStack: node-vue
 
-# Repo-relative command that runs the Agent Development Harness's gate floor.
-harness.runCommand: tools/qa/run-qa.sh
+# ── Mutation ────────────────────────────────────────────────────────────────────────────────────────
+# command          the full run. Used when only tests changed (unless testOnlyCommand is set), and as
+#                  the fallback when changedCommand is unset.
+# changedCommand   used when product source changed. {changedFiles} = the staged source files,
+#                  comma-separated.
+# testOnlyCommand  optional. Used when the commit changes tests and no product source.
+# report           mutation-testing-report-schema JSON, written by the command. Path inside the tree.
+# threshold        the minimum score (%), recomputed by the harness from the report's mutants.
+# supportFiles     untracked files the tools need, copied into the snapshot (comma-separated).
+harness.mutation.command: npx --no stryker run
+harness.mutation.changedCommand: npx --no stryker run --mutate {changedFiles}
+harness.mutation.testOnlyCommand: npx --no stryker run
+harness.mutation.report: reports/mutation/mutation.json
+harness.mutation.threshold: 60
+harness.mutation.supportFiles: stryker.config.json
 
-# Where the E2E project lives, and how to run it.
-e2e.path: e2e
-e2e.regressionCommand: npm run test:regression
-e2e.ticketCommand: npm test -- --grep {ticketId}
+# ── Property-based ──────────────────────────────────────────────────────────────────────────────────
+# The command must write JUnit XML to `report`. Zero executed tests is BLOCKED, never a pass.
+harness.property.command: npx vitest run property.spec --reporter=junit --outputFile.junit=reports/property/junit.xml
+harness.property.report: reports/property/junit.xml
 
-# Optional — additional browser/UI engines beyond Playwright. Omit entirely for single-engine
-# projects (defaults to "playwright" alone). Uncomment to also drive Claude in Chrome:
-# e2e.engines: playwright,claude-in-chrome
-# e2e.claudeInChrome.scenarios: e2e/data/browser-explore
-# e2e.claudeInChrome.baseUrlEnv: QA_BASE_URL
+# ── Fault injection ─────────────────────────────────────────────────────────────────────────────────
+# casePattern (optional regex on "<classname> <name>"): only matching cases count as this control's
+# evidence, so a failed login/setup case is reported as BLOCKED rather than as a product failure.
+harness.faultInjection.command: PLAYWRIGHT_JUNIT_OUTPUT_NAME=reports/fault-injection/junit.xml npx playwright test --grep @fault --reporter=junit
+harness.faultInjection.report: reports/fault-injection/junit.xml
+harness.faultInjection.casePattern: "@fault"
 
-# Optional — model/task routing recommendations (advisory only; this kit never calls a model or
-# switches one for you — see core/model-router-contract.md). Omit entirely to leave routing off:
-# router.enabled: true
-# router.riskPaths: src/services/auth*,src/**/*cognito*,src/**/*phi*
-# router.riskKeywords: cognito,oauth,phi,patient,payment
-# router.tiers.fast.agent: qa-fast-check
-# router.tiers.standard.agent: qa-standard-review
-# router.tiers.deep.agent: qa-deep-review
+# ── Lint (extra control, optional) ──────────────────────────────────────────────────────────────────
+# A ratchet: fails only on lint errors ABOVE the recorded baseline. Create the baseline once with
+#   python3 "$HARNESS_HOME/tools/harness/lint_ratchet.py" --update -- .
+# and commit it. The baseline is a tracked project file, so it is part of the tree being tested.
+harness.lint.enabled: true
+harness.lint.command: python3 "$HARNESS_HOME/tools/harness/lint_ratchet.py" -- .
+harness.lint.baseline: qa-lint-baseline.json
 
-# Optional - TEST DEPTH (tools/qa-workflow/run_test_depth.py), run inside the harness stage at code
-# completion, on the developer's local checkout (nothing deployed). With product source present, a control
-# with no command, no fresh report or zero tests executed is BLOCKED, never skipped.
-# Kit scripts are called from the kit, not copied in — e.g. a lint ratchet as the gate floor:
-#   harness.runCommand: python3 "$QA_HOME/tools/qa-workflow/lint_ratchet.py" -- . && npx tsc --noEmit
-#   (its baseline is the project's own file: <project>/qa-lint-baseline.json, created with --update)
-# harness.mutation.command: npx --no stryker run
-# harness.mutation.changedCommand: npx --no stryker run --mutate {changedFiles}
-# harness.mutation.baseRef: origin/main
-# harness.mutation.supportFiles: stryker.config.json
-# harness.mutation.report: reports/mutation/mutation.json
-# harness.mutation.threshold: 60
-# harness.property.command: npx vitest run property.spec --reporter=default --reporter=junit --outputFile.junit=reports/property/junit.xml
-# harness.property.report: reports/property/junit.xml
-# Fault injection runs against a LOCAL build too (see examples/engines/playwright/local-app.md):
-# harness.faultInjection.command: cd e2e && LOCAL_APP=1 PW_AUTH_DIR=.auth-local PLAYWRIGHT_JUNIT_OUTPUT_NAME=../reports/fault-injection/junit.xml npx playwright test "fault\.spec" --grep @fault --reporter=list,junit
-# harness.faultInjection.report: reports/fault-injection/junit.xml
-# harness.faultInjection.casePattern: @fault
-# harness.testDepth.timeoutMinutes: 90
+# ── Snapshot ────────────────────────────────────────────────────────────────────────────────────────
+# link   folders that are not in git but the tools need (dependencies). Linked, never copied.
+# copy   further untracked files to copy in (for example a local .env the fault tests read).
+harness.snapshot.link: node_modules
+harness.snapshot.copy:
 
-# Optional - ACCEPTANCE-CRITERIA CHECKS instead of a per-ticket E2E suite. The ticket command runs one
-# small Playwright check per criterion (titled <TICKET>-AC-NN) on the local build, keeping a screenshot as
-# proof; tools/qa-workflow/ac_coverage.py joins each criterion to its check. A criterion with no check,
-# no proof, or marked manual keeps the ticket from PASS (BLOCKED, named in ac-coverage.md).
-# See examples/engines/playwright/run-ac.mjs and acceptance.example.yaml.
-# The runner stays in the kit ($QA_HOME is set by `qa`); nothing is copied into the project:
-# e2e.ticketCommand: node "$QA_HOME/examples/engines/playwright/run-ac.mjs" {ticketId}
-# e2e.specDir: tests/ac
-# e2e.acceptanceCriteria: true
-
-# Where result records and case evidence are written (repo-relative).
-evidence.root: reports/qa-workflow
-
-# Tracker/publisher adapters — named here, implemented by whatever tool the project's own
-# CLAUDE.md or agent config already wires up (an MCP bridge, a CLI, etc). This kit never calls
-# a tracker or publisher API directly.
-tracker.type: jira
-tracker.projectKey: ACME
-publisher.type: confluence
-publisher.target: qa
+# Per-command time limit. A command that runs past it is BLOCKED.
+harness.testDepth.timeoutMinutes: 90

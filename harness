@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# harness — the pre-commit test harness. A thin launcher only: every verdict, exit code and record
+# comes from the scripts it calls, unchanged, so nothing here can turn a FAIL or BLOCKED into a pass.
+#
+#   harness check                  judge the staged changes, exactly as the pre-commit hook does
+#   harness check --base <ref>     judge everything changed since <ref> (CI: a pull request)
+#   harness evidence [<tree>]      show the latest evidence (or the record for one staged tree)
+#   harness evidence --commit <tree>   stage that record so it goes into your next commit
+#   harness init                   create qa.config.yaml and .githooks/pre-commit in this project
+#   harness where                  show the kit folder, the project, and what is configured
+#   harness selftest               prove the harness can fail (runs its own fault-injection suites)
+#
+# STANDALONE. This kit lives in its OWN folder and judges whatever project you run it in. Put this
+# folder on PATH, cd into a project, run `harness ...`:
+#   HARNESS_HOME          = this kit's folder (where this file is)
+#   HARNESS_PROJECT_ROOT  = the project: the git root of the current directory
+# Both are exported (QA_HOME / QA_PROJECT_ROOT are the same values under their older names), so a
+# project's qa.config.yaml can call kit scripts as "$HARNESS_HOME/tools/harness/...".
+set -uo pipefail
+
+# pwd -W (Git Bash) gives a Windows path (D:/...) that python and node also understand.
+HARNESS_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && { pwd -W 2>/dev/null || pwd; })"
+export HARNESS_HOME QA_HOME="$HARNESS_HOME"
+kit="$HARNESS_HOME/tools/harness"
+
+usage() {
+  sed -n '4,10p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# NOT `command -v python3`: on stock Windows that finds the Microsoft Store stub. Run something.
+PY=""
+for cand in python3 python py; do
+  if "$cand" -c "" >/dev/null 2>&1; then PY="$cand"; break; fi
+done
+[ -n "$PY" ] || { echo "harness: no runnable Python found (tried python3, python, py). Not a pass." >&2; exit 2; }
+
+cmd="${1:-}"; shift || true
+
+# Commands that need no project.
+case "$cmd" in
+  ''|-h|--help|help)
+    usage; exit 0 ;;
+  selftest)
+    # The self-tests judge the KIT, in throwaway repositories they build themselves — never a project.
+    cd "$HARNESS_HOME" || exit 2
+    unset QA_PROJECT_ROOT HARNESS_PROJECT_ROOT HARNESS_SKIP
+    rc=0
+    for suite in tools/gates/check_gates_test.py tools/harness/test_test_depth.py tools/harness/test_precommit.py; do
+      if [ -f "$suite" ]; then
+        "$PY" "$suite"; r=$?
+        [ "$r" -gt "$rc" ] && rc=$r
+      else
+        echo "harness selftest: $suite is missing — a suite that did not run is not a pass." >&2
+        [ "$rc" -lt 2 ] && rc=2
+      fi
+    done
+    exit "$rc"
+    ;;
+esac
+
+# Everything else judges a project: the git root of where the command was run.
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo "harness: run this inside a project (a git repository). Current folder is not one: $(pwd)" >&2
+  exit 2
+}
+cd "$root" || { echo "harness: could not enter the project root." >&2; exit 2; }
+export HARNESS_PROJECT_ROOT="$root" QA_PROJECT_ROOT="$root"
+
+case "$cmd" in
+  check)
+    exec "$PY" "$kit/precommit.py" "$@"
+    ;;
+  evidence)
+    exec "$PY" "$kit/evidence.py" "$@"
+    ;;
+  where)
+    echo "kit (HARNESS_HOME):             $HARNESS_HOME"
+    echo "project (HARNESS_PROJECT_ROOT): $root"
+    if [ -f qa.config.yaml ]; then
+      echo "config:                         $root/qa.config.yaml"
+      "$PY" "$kit/config.py"
+    else
+      echo "config:                         MISSING — run 'harness init'"
+    fi
+    hooks="$(git config --get core.hooksPath 2>/dev/null || true)"
+    if [ "$hooks" = ".githooks" ] && [ -f .githooks/pre-commit ]; then
+      echo "pre-commit hook:                installed (.githooks/pre-commit)"
+    else
+      echo "pre-commit hook:                NOT installed — run: git config core.hooksPath .githooks"
+    fi
+    ;;
+  init)
+    made=0
+    if [ -f qa.config.yaml ]; then
+      echo "harness init: qa.config.yaml already exists — left untouched."
+    else
+      cp "$HARNESS_HOME/examples/qa.config.example.yaml" qa.config.yaml || exit 2
+      echo "harness init: created qa.config.yaml — fill in every command."
+      made=1
+    fi
+    if [ -f .githooks/pre-commit ]; then
+      echo "harness init: .githooks/pre-commit already exists — left untouched."
+    else
+      mkdir -p .githooks && cp "$HARNESS_HOME/.githooks/pre-commit" .githooks/pre-commit || exit 2
+      chmod +x .githooks/pre-commit 2>/dev/null || true
+      echo "harness init: created .githooks/pre-commit."
+      made=1
+    fi
+    echo "harness init: to turn the hook on for this clone, run:  git config core.hooksPath .githooks"
+    [ "$made" -eq 1 ] || exit 0
+    ;;
+  *)
+    echo "harness: unknown command '$cmd'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,54 @@
+# CI backstop for the pre-commit harness.
+#
+# WHY THIS EXISTS. The pre-commit hook is advisory: `git commit --no-verify` skips it and writes no
+# evidence. This workflow runs the SAME check on every pull request, on the whole change since the
+# base branch, so a bypassed hook is caught here.
+#
+# IT ONLY ENFORCES WITH BRANCH PROTECTION. Mark the `harness` job as a required status check on the
+# default branch (Settings → Branches). Without that, a red run here is advice, the same as the hook.
+#
+# EVIDENCE. The hook leaves evidence untracked, so it is not in git history. The artifact uploaded
+# below is the durable copy.
+#
+# In a project: copy this file, and add the steps that install the project's own dependencies (and
+# the kit, if it is not vendored under tools/) before "Harness check".
+name: harness
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the merge-base with the base branch must be reachable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Self-test — prove the harness can fail
+        run: ./harness selftest
+
+      # Projects: install dependencies here (npm ci, pip install, ...).
+
+      - name: Harness check
+        if: github.event_name == 'pull_request'
+        run: ./harness check --base "origin/${{ github.base_ref }}"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-evidence
+          path: qa-evidence/
+          include-hidden-files: true
+          if-no-files-found: ignore

@@ -1,11 +1,8 @@
-# tools/qa/evidence/ is deliberately NOT ignored. The handbook says evidence has to outlive the
-# terminal that produced it, and a kit that ignores its own evidence file documents a practice it
-# does not follow. It is a small file, rewritten by each run — that churn is the point, not a cost.
 __pycache__/
 .trace/
 *.pyc
 .DS_Store
 
-# QA harness: local build + local saved logins (examples/engines/playwright/local-app.md)
-/.qa-local-build
-.auth-local/
+# Harness evidence is untracked on purpose (the folder also ignores itself). CI uploads it as an
+# artifact; that is the durable copy.
+qa-evidence/
