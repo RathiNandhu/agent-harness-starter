@@ -5,14 +5,30 @@
   "type": "object",
   "additionalProperties": true,
   "anyOf": [
-    { "required": ["harness.mutation.command"] },
-    { "required": ["harness.mutation.changedCommand"] }
+    {
+      "required": [
+        "harness.mutation.command"
+      ]
+    },
+    {
+      "required": [
+        "harness.mutation.changedCommand"
+      ]
+    }
   ],
-  "required": ["harness.property.command", "harness.faultInjection.command"],
+  "required": [
+    "harness.property.command",
+    "harness.faultInjection.command"
+  ],
   "properties": {
-    "project.name": { "type": "string", "description": "Free text. Not read by the harness." },
-    "project.techStack": { "type": "string", "description": "Free text. Not read by the harness." },
-
+    "project.name": {
+      "type": "string",
+      "description": "Free text. Not read by the harness."
+    },
+    "project.techStack": {
+      "type": "string",
+      "description": "Free text. Not read by the harness."
+    },
     "harness.mutation.command": {
       "type": "string",
       "description": "The full mutation run. Used for a test-only commit (unless testOnlyCommand is set) and as the fallback when changedCommand is unset."
@@ -39,56 +55,144 @@
       "type": "string",
       "description": "Comma-separated untracked files the tools need (a local tool config). Copied into the snapshot when the staged tree does not hold them."
     },
-
-    "harness.property.command": { "type": "string", "description": "Runs the property-based tests and writes JUnit XML to harness.property.report." },
-    "harness.property.report": { "type": "string", "default": "reports/property/junit.xml" },
-
-    "harness.faultInjection.command": { "type": "string", "description": "Runs the fault-injection tests and writes JUnit XML to harness.faultInjection.report." },
-    "harness.faultInjection.report": { "type": "string", "default": "reports/fault-injection/junit.xml" },
+    "harness.property.command": {
+      "type": "string",
+      "description": "Runs the property-based tests and writes JUnit XML to harness.property.report."
+    },
+    "harness.property.report": {
+      "type": "string",
+      "default": "reports/property/junit.xml"
+    },
+    "harness.faultInjection.command": {
+      "type": "string",
+      "description": "Runs the fault-injection tests and writes JUnit XML to harness.faultInjection.report."
+    },
+    "harness.faultInjection.report": {
+      "type": "string",
+      "default": "reports/fault-injection/junit.xml"
+    },
     "harness.faultInjection.casePattern": {
       "type": "string",
       "description": "Optional regex on \"<classname> <name>\". Only matching cases are this control's evidence; a failure in a non-matching (setup) case with zero matching cases executed is BLOCKED. harness.property.casePattern works the same way."
     },
-
-    "harness.lint.enabled": { "type": "string", "enum": ["true", "false"], "default": "false", "description": "Turns the extra lint control on." },
-    "harness.lint.command": { "type": "string", "description": "Judged by exit code: 0 PASS, 1 FAIL (new lint errors), anything else BLOCKED." },
+    "harness.lint.enabled": {
+      "type": "string",
+      "enum": [
+        "true",
+        "false"
+      ],
+      "default": "false",
+      "description": "Turns the extra lint control on."
+    },
+    "harness.lint.command": {
+      "type": "string",
+      "description": "Judged by exit code: 0 PASS, 1 FAIL (new lint errors), anything else BLOCKED."
+    },
     "harness.lint.baseline": {
       "type": "string",
       "default": "qa-lint-baseline.json",
       "description": "The lint ratchet's baseline, a TRACKED project file. Passed to the command as HARNESS_LINT_BASELINE."
     },
-
     "harness.snapshot.link": {
       "type": "string",
       "default": "node_modules",
       "description": "Comma-separated folders that are not in git but the tools need. Linked into the snapshot (junction on Windows, symlink elsewhere), never copied."
     },
-    "harness.snapshot.copy": { "type": "string", "description": "Comma-separated untracked files copied into the snapshot (for example a local .env)." },
-
-    "harness.testDepth.timeoutMinutes": { "type": "string", "default": "60", "description": "Per-command time limit. Past it the control is BLOCKED." },
-
-    "harness.aiTest.baseUrl": { "type": "string", "description": "`harness ai-test` only. Address of the application Claude tests. Required for that command." },
-    "harness.aiTest.allowedHosts": { "type": "string", "default": "localhost,127.0.0.1", "description": "Comma-separated hosts baseUrl may point at. Page contents are sent to the model provider, so list only environments that hold synthetic data." },
-    "harness.aiTest.ticketCommand": { "type": "string", "description": "Prints the ticket text and acceptance criteria. {ticket} is replaced by the ticket id. Not needed when --ticket-file is passed." },
-    "harness.aiTest.apiKeyCommand": { "type": "string", "description": "Prints the Claude API key, fetched from a secret store (AWS Secrets Manager, SSM Parameter Store). Never put a key in this file. Leave empty to use ANTHROPIC_API_KEY or an `ant auth login` sign-in." },
-    "harness.aiTest.playwrightDir": { "type": "string", "default": ".", "description": "Folder where Playwright (and @anthropic-ai/sdk) is installed and where the replay command runs." },
-    "harness.aiTest.storageState": { "type": "string", "description": "A Playwright storage-state file holding a signed-in session, so no password is ever given to the model." },
-    "harness.aiTest.sessionStorageFile": { "type": "string", "description": "A JSON object of sessionStorage entries written into every page before the app loads, for apps that keep their sign-in there (storageState does not carry sessionStorage)." },
-    "harness.aiTest.prepareCommand": { "type": "string", "description": "Runs from playwrightDir after the application is up and before the AI starts, for example to refresh the saved sign-in. Non-zero exit: BLOCKED." },
-    "harness.aiTest.testImport": { "type": "string", "default": "import { test, expect } from '@playwright/test';", "description": "The import line written at the top of each saved test, for projects whose tests use their own fixtures." },
-    "harness.aiTest.startPath": { "type": "string", "default": "/", "description": "Path each scenario opens first." },
-    "harness.aiTest.startCommand": { "type": "string", "description": "Starts the application when baseUrl is not answering. Stopped again when the run ends." },
-    "harness.aiTest.startTimeoutSeconds": { "type": "string", "default": "120" },
-    "harness.aiTest.specDir": { "type": "string", "description": "Where passing scenarios are saved as Playwright tests. Default: <playwrightDir>/tests/ai." },
-    "harness.aiTest.replayCommand": { "type": "string", "default": "npx playwright test {spec}", "description": "Runs one saved test with no AI, from playwrightDir. {spec} is the test's path. Exit 0 keeps the test; anything else rejects it." },
-    "harness.aiTest.relativeUrls": { "type": "string", "enum": ["true", "false"], "default": "true", "description": "Write same-site addresses as paths, so saved tests follow the project's Playwright baseURL." },
-    "harness.aiTest.hints": { "type": "string", "description": "One line told to the model about the application (where things are, which test records it may use)." },
-    "harness.aiTest.model": { "type": "string", "default": "claude-opus-5-5" },
-    "harness.aiTest.effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "default": "medium" },
-    "harness.aiTest.fallbacks": { "type": "string", "enum": ["default", "off"], "default": "default", "description": "default: if the model declines a request, the API re-runs it on a fallback model." },
-    "harness.aiTest.maxScenarios": { "type": "string", "default": "6", "description": "Cost limit: scenarios run per ticket." },
-    "harness.aiTest.maxSteps": { "type": "string", "default": "30", "description": "Cost limit: model turns per scenario. Past it the scenario is BLOCKED." },
-    "harness.aiTest.actionTimeoutMs": { "type": "string", "default": "8000" },
-    "harness.aiTest.timeoutMinutes": { "type": "string", "default": "30", "description": "Time limit for the whole AI run. Past it the run is BLOCKED." }
+    "harness.snapshot.copy": {
+      "type": "string",
+      "description": "Comma-separated untracked files copied into the snapshot (for example a local .env)."
+    },
+    "harness.testDepth.timeoutMinutes": {
+      "type": "string",
+      "default": "60",
+      "description": "Per-command time limit. Past it the control is BLOCKED."
+    },
+    "harness.aiTest.baseUrl": {
+      "type": "string",
+      "description": "`harness ai-test` only. Address of the application to test. Required for that command."
+    },
+    "harness.aiTest.allowedHosts": {
+      "type": "string",
+      "default": "localhost,127.0.0.1",
+      "description": "Comma-separated hosts baseUrl may point at. Page contents go to the model provider: list only environments with synthetic data."
+    },
+    "harness.aiTest.playwrightDir": {
+      "type": "string",
+      "default": ".",
+      "description": "Folder with Playwright, its config, and Playwright's test agents (npx playwright init-agents --loop=claude)."
+    },
+    "harness.aiTest.seed": {
+      "type": "string",
+      "default": "tests/seed.spec.ts",
+      "description": "Seed test, relative to playwrightDir: opens the app signed in. The agents start from it, and the tests import the way it does."
+    },
+    "harness.aiTest.specDir": {
+      "type": "string",
+      "description": "Where each ticket's tests go (a folder per ticket). Default: <playwrightDir>/tests/ai."
+    },
+    "harness.aiTest.ticketCommand": {
+      "type": "string",
+      "description": "Prints the ticket and its acceptance criteria; {ticket} is replaced by the id. Not needed with --ticket-file."
+    },
+    "harness.aiTest.ticketPattern": {
+      "type": "string",
+      "description": "Regex finding the ticket id in the branch name, for the commit hook. Example: PROJ-[0-9]+."
+    },
+    "harness.aiTest.onCommit": {
+      "type": "string",
+      "enum": [
+        "true",
+        "false"
+      ],
+      "default": "false",
+      "description": "Run the AI ticket test in the pre-commit hook after every script control passed."
+    },
+    "harness.aiTest.env": {
+      "type": "string",
+      "description": "Comma-separated NAME=value pairs for Claude Code, Playwright's tool server and the test run (for example the base URL the project's Playwright config reads)."
+    },
+    "harness.aiTest.runArgs": {
+      "type": "string",
+      "description": "Extra arguments for the one test command Claude Code may run (for example --project=chromium)."
+    },
+    "harness.aiTest.testsPerAc": {
+      "type": "string",
+      "default": "3",
+      "description": "Most tests the agents may write per acceptance criterion."
+    },
+    "harness.aiTest.denyRead": {
+      "type": "string",
+      "default": "**/.env,**/.env.*,**/.auth/**,**/.auth-local/**",
+      "description": "Comma-separated paths Claude Code may not read or edit (secrets, saved sign-ins)."
+    },
+    "harness.aiTest.model": {
+      "type": "string",
+      "description": "Claude Code model for the run (for example sonnet). Empty: Claude Code's default."
+    },
+    "harness.aiTest.claudeCommand": {
+      "type": "string",
+      "description": "The Claude Code command, if `claude` is not on PATH."
+    },
+    "harness.aiTest.startCommand": {
+      "type": "string",
+      "description": "Starts the application when baseUrl is not answering; stopped when the run ends."
+    },
+    "harness.aiTest.startTimeoutSeconds": {
+      "type": "string",
+      "default": "120"
+    },
+    "harness.aiTest.prepareCommand": {
+      "type": "string",
+      "description": "Runs from playwrightDir after the app is up and before Claude Code starts (for example refreshing the saved sign-in). Non-zero exit: BLOCKED."
+    },
+    "harness.aiTest.hints": {
+      "type": "string",
+      "description": "One line about the application, given to the planner."
+    },
+    "harness.aiTest.timeoutMinutes": {
+      "type": "string",
+      "default": "30",
+      "description": "Time limit for each Claude Code step."
+    }
   }
 }

@@ -160,11 +160,12 @@ def record(args: argparse.Namespace) -> int:
         if ai is None:
             ai_part.update(overall="BLOCKED", reason="harness ai-test left no result")
         else:
-            ai_part = {"overall": ai.get("overall", "BLOCKED"), "model": ai.get("model", ""),
-                       "scenarios": [{"id": s["id"], "title": s["title"], "verdict": s["verdict"]}
-                                     for s in ai.get("scenarios", [])],
-                       "savedTests": [s["spec"] for s in ai.get("scenarios", []) if s.get("spec")],
-                       "usage": ai.get("usage", {}), "reason": ai.get("reason", "")}
+            # NEW-TESTS (written, not yet reviewed) is not OK: only reviewed tests count.
+            ai_part = {"overall": ai.get("overall", "BLOCKED"), "model": "Claude Code + Playwright test agents",
+                       "scenarios": [{"id": a["ac"], "title": a["text"], "verdict": a["verdict"]}
+                                     for a in ai.get("acs", [])],
+                       "savedTests": ai.get("specFiles", []) if ai.get("overall") != "NEW-TESTS" else [],
+                       "usage": ai.get("seconds", {}), "reason": ai.get("reason", "")}
 
     rec = {"schemaVersion": "1.0", "kind": "pr-record", "ticket": args.ticket, "commit": head_sha,
            "base": args.base, "mergeBase": mb.stdout.strip(),

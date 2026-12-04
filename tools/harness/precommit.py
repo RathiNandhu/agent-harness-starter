@@ -32,12 +32,14 @@ USAGE
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -147,6 +149,30 @@ def finish(root: Path, rec: dict) -> int:
     return engine.exit_code(overall)
 
 
+def ai_on_commit(root: Path) -> dict:
+    """Run `harness ai-test --hook` and turn its result into one more control row."""
+    row = {"name": "ai-test", "verdict": "BLOCKED", "metric": "", "detail": "", "evidencePath": ""}
+    if os.environ.get("HARNESS_AI_SKIP", "").strip() == "1":
+        row.update(verdict="SKIPPED", detail="HARNESS_AI_SKIP=1 was set: the AI ticket test did not run. Not a pass.")
+        return row
+    started = time.time() - 1
+    print("harness: script controls passed — AI ticket test (Claude Code + Playwright agents)", flush=True)
+    rc = subprocess.run([sys.executable, str(KIT / "tools" / "harness" / "ai_test.py"), "--hook"], cwd=root,
+                        env=changed.clean_env()).returncode
+    runs = [p for p in (root / evidence.EVIDENCE_DIR / "ai-test").glob("*/*/result.json") if p.stat().st_mtime >= started]
+    if not runs:
+        row["detail"] = f"ai-test exit {rc} and left no result (no ticket id in the branch, or it could not start)"
+        return row
+    latest = max(runs, key=lambda p: p.stat().st_mtime)
+    res = json.loads(latest.read_text(encoding="utf-8"))
+    acs = res.get("acs", [])
+    row.update(verdict={"PASS": "PASS", "FAIL": "FAIL"}.get(res.get("overall"), "BLOCKED"),
+               metric=f"{sum(1 for a in acs if a['verdict'] == 'PASS')}/{len(acs)} acceptance criteria passed" if acs else "",
+               detail=res.get("reason") or "; ".join(res.get("problems", [])[:2]),
+               evidencePath=latest.parent.relative_to(root).as_posix() + "/report.md")
+    return row
+
+
 def main(argv: list[str]) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -221,6 +247,12 @@ def main(argv: list[str]) -> int:
         safe_rmtree(snap)
 
     overall = engine.worst([c["verdict"] for c in controls])
+    # The AI ticket test runs only after every script control passed, and only where the project
+    # switched it on (harness.aiTest.onCommit). It tests the working folder, not the snapshot, because
+    # the app is built and the new tests are written there.
+    if overall == "PASS" and cfg.get("harness.aiTest.onCommit", "false").lower() == "true":
+        controls.append(ai_on_commit(root))
+        overall = engine.worst([c["verdict"] for c in controls if c["verdict"] != "SKIPPED"])
     logs = sorted(run.rel(p) for p in out_dir.glob("*.log"))
     return finish(root, evidence.record(tree, "code-change", code, git_base, controls, overall, logs=logs))
 

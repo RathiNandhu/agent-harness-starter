@@ -27,19 +27,7 @@ import testkit as tk  # noqa: E402
 
 results = tk.Results()
 
-FAKE_AGENT = r'''
-import json, os, pathlib, sys
-job = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-pathlib.Path(os.environ["AGENT_MARK"]).write_text("ran", encoding="utf-8")
-act = lambda tool, **i: {"n": 1, "tool": tool, "input": i, "check": tool.startswith("expect_"), "ok": True, "error": None}
-s = {"id": "S1", "title": "save shows Saved", "steps": "x", "expected": "Saved", "screenshot": None, "blocked": None,
-     "actions": [act("click", target={"by": "role", "value": "button", "name": "Save"}),
-                 act("expect_text", target={"by": "testid", "value": "toast"}, text="Saved")],
-     "finish": {"verdict": "pass", "reason": "the AI saw Saved"}}
-res = {"status": "ok", "reason": "", "model": "scripted", "plan": {"scenarios": [s], "dropped": 0, "notCovered": []},
-       "scenarios": [s], "usage": {"requests": 2}}
-(pathlib.Path(job["outDir"]) / "agent-result.json").write_text(json.dumps(res), encoding="utf-8")
-'''
+FAKE_CLAUDE = tk.FAKE_CLAUDE
 
 
 class Quiet(http.server.BaseHTTPRequestHandler):
@@ -55,29 +43,39 @@ server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 UP = f"http://127.0.0.1:{server.server_address[1]}"
 FAILING_MUT = f"{tk.FAKE_CMD} mutation 4 6"   # 40%, under the 60% threshold
-SAVED = "tests/ai/t-1-s1.ai.spec.ts"
+SAVED = ["e2e/tests/ai/t-1/ac1.spec.ts", "e2e/tests/ai/t-1/ac2.spec.ts"]
 
 
 def sandbox(**over: str) -> Path:
     def cfg(root: Path) -> dict[str, str]:
-        base = {"harness.aiTest.baseUrl": UP, "harness.aiTest.replayCommand": f"{tk.PY} -c \"\""}
+        base = {"harness.aiTest.baseUrl": UP, "harness.aiTest.playwrightDir": "e2e"}
         base.update(over)
         return tk.full(root, **base)
     root = tk.sandbox(cfg)
-    tk.put(root, "tools/fake_agent.py", FAKE_AGENT)
+    tk.put(root, "tools/fake_claude.py", FAKE_CLAUDE)
     tk.put(root, "ticket.txt", "AC1: Save shows Saved.\n")
+    tk.put(root, "e2e/tests/seed.spec.ts", "// seed\n")
+    tk.put(root, "e2e/.mcp.json", "{}\n")
+    tk.put(root, "e2e/.claude/agents/playwright-test-planner.md", "planner\n")
+    tk.put(root, "e2e/.claude/agents/playwright-test-generator.md", "generator\n")
     tk.git(root, "add", "-A", check=True)
     tk.git(root, "commit", "-q", "-m", "tools", check=True)
     tk.git(root, "branch", "-f", "base", check=True)
     tk.git(root, "checkout", "-q", "-b", "feat/T-1", check=True)
     tk.stage(root, "src/feature.ts", "export const feature = 1;\n")
     tk.git(root, "commit", "-q", "-m", "T-1 feature", check=True)
+    # The ticket's tests were written by an earlier run and reviewed: pr-record only reruns them.
+    tk.run_script(root, "ai_test.py", "T-1", "--ticket-file", "ticket.txt", **env(root))
+    tk.git(root, "add", "e2e/tests/ai", check=True)
+    tk.git(root, "commit", "-q", "-m", "T-1 reviewed tests", check=True)
+    (root / "marks/agent.txt").unlink()
     return root
 
 
 def env(root: Path) -> dict[str, str]:
-    return {"HARNESS_AI_AGENT": f'{tk.PY} "{(root / "tools/fake_agent.py").as_posix()}"',
-            "AGENT_MARK": (root / "marks/agent.txt").as_posix()}
+    (root / "marks").mkdir(exist_ok=True)
+    return {"HARNESS_CLAUDE": f'{tk.PY} "{(root / "tools/fake_claude.py").as_posix()}"',
+            "FAKE_MARKS": (root / "marks/agent.txt").as_posix()}
 
 
 def rec_cmd(root: Path, **extra: str) -> tuple[int, str]:
@@ -96,8 +94,9 @@ def record_json(root: Path) -> dict:
 
 def commit_record(root: Path, with_tests: bool = True) -> None:
     tk.git(root, "add", "qa-results", check=True)
-    if with_tests:
-        tk.git(root, "add", "tests/ai", check=True)
+    if not with_tests:
+        # The tests were committed earlier; take one out again, as if it had never been added.
+        tk.git(root, "rm", "-q", "--cached", "e2e/tests/ai/t-1/ac2.spec.ts", check=True)
     tk.git(root, "commit", "-q", "-m", "T-1 record", check=True)
 
 
@@ -119,9 +118,9 @@ def record_pass(root):
     r = record_json(root)
     head = tk.git(root, "rev-parse", "HEAD").stdout.strip()
     wrong = None
-    if r["overall"] != "PASS" or r["commit"] != head or r["aiTest"]["savedTests"] != [SAVED]:
+    if r["overall"] != "PASS" or r["commit"] != head or r["aiTest"]["savedTests"] != SAVED:
         wrong = f"record: overall {r['overall']}, saved {r['aiTest']['savedTests']}"
-    elif "AC1" in json.dumps(r) or "the AI saw Saved" in json.dumps(r):
+    elif "Save shows Saved" in json.dumps(r):
         wrong = "the ticket text leaked into the record"
     elif not (root / "qa-results/T-1.md").is_file() or "git add" not in out:
         wrong = "no readable record, or no commit instructions"

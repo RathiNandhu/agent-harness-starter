@@ -85,6 +85,40 @@ GOOD_PROP = f"{FAKE_CMD} junit reports/property/junit.xml 5 0 0"
 GOOD_FAULT = f"{FAKE_CMD} junit reports/fault-injection/junit.xml 3 0 0"
 
 
+# A stand-in for the `claude` command (Claude Code), shared by test_ai_test.py and test_pr_record.py.
+FAKE_CLAUDE = r'''
+import json, os, re, sys, pathlib
+args = sys.argv[1:]
+mark = pathlib.Path(os.environ["FAKE_MARKS"])
+if args[:2] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": os.environ.get("FAKE_AUTH", "claude.ai")}))
+    sys.exit(0)
+prompt = args[args.index("-p") + 1]
+tools = args[args.index("--allowedTools") + 1]
+settings = args[args.index("--settings") + 1]
+phase = ("plan" if "playwright-test-planner" in prompt else "generate" if "playwright-test-generator" in prompt
+         else "run" if "Playwright tests exactly once" in prompt else "other")
+with mark.open("a", encoding="utf-8") as m:
+    m.write(json.dumps({"phase": phase, "tools": tools, "settings": settings,
+                        "apiKey": "ANTHROPIC_API_KEY" in os.environ, "cwd": os.getcwd()}) + "\n")
+if phase == "plan":
+    path = re.search(r"save it\s+as (\S+)\. Seed", prompt).group(1)
+    p = pathlib.Path(path); p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(os.environ.get("FAKE_PLAN", "# plan\n## Acceptance criteria\n- AC1: saves\n- AC2: refuses empty\n"), encoding="utf-8")
+elif phase == "generate":
+    folder = pathlib.Path(re.search(r"Put every test file in (\S+)\.", prompt).group(1))
+    for name, titles in json.loads(os.environ.get("FAKE_SPECS", '{"ac1.spec.ts": ["[AC1] saves"], "ac2.spec.ts": ["[AC2] refuses empty"]}')).items():
+        body = "".join(f"test({json.dumps(t)}, async () => {{}});\n" for t in titles)
+        (folder / name).write_text("import { test } from '../../support/fixture';\n" + body, encoding="utf-8")
+elif phase == "run" and not os.environ.get("FAKE_NO_RESULTS"):
+    rows = json.loads(os.environ.get("FAKE_RESULTS", '[["[AC1] saves", "ai/t-1/ac1.spec.ts", "passed"], ["[AC2] refuses empty", "ai/t-1/ac2.spec.ts", "passed"]]'))
+    suites = [{"title": f, "file": f, "specs": [{"title": t, "file": f, "tests": [{"status": "skipped" if s == "skipped" else "expected",
+              "results": [{"status": s, "attachments": []}]}]}]} for t, f, s in rows]
+    out = pathlib.Path(os.environ["PLAYWRIGHT_JSON_OUTPUT_NAME"]); out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps({"suites": suites}), encoding="utf-8")
+print(json.dumps({"is_error": False, "result": os.environ.get("FAKE_ANSWER", "done")}))
+'''
+
 def git(root: Path, *args: str, env: dict | None = None, check: bool = False) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *IDENT, *args], cwd=root, capture_output=True, text=True, encoding="utf-8",
                           errors="replace", env=env, check=check)

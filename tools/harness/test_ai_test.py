@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-"""Fault injection for `harness ai-test` (ai_test.py, ai_agent.mjs).
+"""Fault injection for `harness ai-test` (ai_test.py) and its place in the commit hook.
 
-The claim under test: **the AI never gives the verdict.** Each case hands the real ai_test.py a record
-of what an AI "did" and asserts the exact exit code, what the report says, and whether a test file was
-saved. No case calls a model or opens a browser:
+The claims under test:
+  - the verdict per acceptance criterion comes from Playwright's own result file, never from what
+    Claude Code says;
+  - new tests are written once and never count until a person has added them to git;
+  - Claude Code runs with a Claude plan sign-in, no API key in its environment, may write only into
+    the ticket's test folder, may run only the one Playwright command, and may not read secrets;
+  - the commit hook runs the AI test only after every script control passed.
 
-  - most cases replace the agent with a stand-in that writes a prepared record (HARNESS_AI_AGENT);
-  - the last cases run the REAL agent loop (ai_agent.mjs, needs node) against a scripted model and a
-    fake browser, so the loop, the stay-inside-the-application rule and the step limit are exercised.
+`claude` is replaced by a stand-in (HARNESS_CLAUDE) that writes a plan, test files and a Playwright
+JSON result as each case prepares them, and notes how it was called. No model, no browser.
 
 Run: python3 tools/harness/test_ai_test.py
 Exit 0 = every case behaved as specified. Exit 1 = ai-test does not do what it claims.
-Exit 3 = a case could not run here (node is not installed) — not a pass for that case.
 """
 
 from __future__ import annotations
 
 import http.server
 import json
-import shutil
+import os
 import socket
 import sys
 import threading
@@ -30,52 +32,15 @@ import ai_test  # noqa: E402
 
 results = tk.Results()
 EV = "qa-evidence/ai-test"
-SECRET = "sk-test-SECRET-123"
+FOLDER = "e2e/tests/ai/t-1"
 
-FAKE_AGENT = r'''
-import json, os, pathlib, sys
-job = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-out = pathlib.Path(job["outDir"])
-mark = os.environ.get("FAKE_AGENT_MARK")
-if mark:
-    key = "yes" if os.environ.get("ANTHROPIC_API_KEY") == "''' + SECRET + r'''" else "no"
-    pathlib.Path(mark).write_text(f"ran key={key} planOnly={job['planOnly']}", encoding="utf-8")
-result = json.loads(pathlib.Path(os.environ["FAKE_AGENT_RESULT"]).read_text(encoding="utf-8"))
-(out / "agent-result.json").write_text(json.dumps(result), encoding="utf-8")
-print("stand-in agent ran")
-sys.exit(0 if result.get("status") == "ok" else 2)
-'''
-
-FAKE_REPLAY = r'''
-import pathlib, sys
-rc, spec = int(sys.argv[1]), pathlib.Path(sys.argv[2])
-if not spec.is_file():
-    print("spec not found:", spec); sys.exit(9)
-print("replayed", spec.as_posix())
-sys.exit(rc)
-'''
-
-FAKE_BROWSER = r'''
-import fs from "node:fs";
-export async function launch() {
-  return {
-    async newScenario() {},
-    async act(name, input) {
-      if (input?.target?.value === "missing") throw new Error("no element matches");
-    },
-    async observe() { return { url: "http://127.0.0.1/", title: "Sandbox", snapshot: '- button "Save"' }; },
-    async screenshot(file) { fs.writeFileSync(file, "png"); },
-    async close() {},
-  };
-}
-'''
+FAKE_CLAUDE = tk.FAKE_CLAUDE
 
 
 class Quiet(http.server.BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"ok")
 
     def log_message(self, *_a):
         pass
@@ -92,55 +57,45 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def act(tool: str, ok: bool = True, **inp) -> dict:
-    return {"n": 0, "tool": tool, "input": inp, "check": tool.startswith("expect_"), "ok": ok,
-            "error": None if ok else "Timeout 8000ms exceeded"}
-
-
-SAVE = {"by": "role", "value": "button", "name": "Save"}
-STEPS_OK = [act("click", target=SAVE), act("expect_text", target={"by": "testid", "value": "toast"}, text="Saved")]
-
-
-def scn(sid: str, verdict: str | None, actions: list[dict], blocked: str | None = None) -> dict:
-    return {"id": sid, "title": f"scenario {sid}", "steps": "do it", "expected": "it shows Saved",
-            "actions": actions, "blocked": blocked, "screenshot": None,
-            "finish": {"verdict": verdict, "reason": f"the AI said {verdict}"} if verdict else None}
-
-
-def agent_result(*scns: dict, status: str = "ok", reason: str = "") -> dict:
-    return {"status": status, "reason": reason, "model": "scripted",
-            "plan": {"scenarios": [{k: s[k] for k in ("id", "title", "steps", "expected")} for s in scns],
-                     "dropped": 0, "notCovered": ["the reminder email is sent by a background job"]},
-            "scenarios": list(scns),
-            "usage": {"requests": 3, "input": 100, "output": 50, "cacheRead": 0, "cacheWrite": 0}}
-
-
-def sandbox(replay_rc: int = 0, **over: str) -> Path:
+def sandbox(agents: bool = True, **over: str) -> Path:
     def cfg(root: Path) -> dict[str, str]:
-        base = {"harness.aiTest.baseUrl": UP,
-                "harness.aiTest.replayCommand": f'{tk.PY} tools/fake_replay.py {replay_rc} {{spec}}'}
+        base = {"harness.aiTest.baseUrl": UP, "harness.aiTest.playwrightDir": "e2e",
+                "harness.aiTest.ticketPattern": "T-[0-9]+"}
         base.update(over)
         return tk.full(root, **base)
     root = tk.sandbox(cfg)
-    tk.put(root, "tools/fake_agent.py", FAKE_AGENT)
-    tk.put(root, "tools/fake_replay.py", FAKE_REPLAY)
-    tk.put(root, "ticket.txt", "As a user I can save the form.\nAC1: a 'Saved' message appears.\n")
+    tk.put(root, "tools/fake_claude.py", FAKE_CLAUDE)
+    tk.put(root, "e2e/tests/seed.spec.ts", "// seed\n")
+    tk.put(root, "ticket.txt", "AC1: saves. AC2: refuses an empty name.\n")
+    if agents:
+        tk.put(root, "e2e/.mcp.json", "{}\n")
+        tk.put(root, "e2e/.claude/agents/playwright-test-planner.md", "planner\n")
+        tk.put(root, "e2e/.claude/agents/playwright-test-generator.md", "generator\n")
+    tk.git(root, "add", "-A", check=True)
+    tk.git(root, "commit", "-q", "-m", "setup", check=True)
     return root
 
 
-def run(root: Path, result: dict | None, *args: str, ticket_file: bool = True, **env: str) -> tuple[int, str]:
-    extra = dict(env)
-    if result is not None:
-        tk.put(root, "marks/result.json", json.dumps(result))
-        extra.setdefault("HARNESS_AI_AGENT", f'{tk.PY} "{(root / "tools/fake_agent.py").as_posix()}"')
-        extra["FAKE_AGENT_RESULT"] = (root / "marks/result.json").as_posix()
-        extra["FAKE_AGENT_MARK"] = (root / "marks/agent.txt").as_posix()
-    argv = ["T-1", *(["--ticket-file", "ticket.txt"] if ticket_file else []), *args]
-    return tk.run_script(root, "ai_test.py", *argv, **extra)
+def run(root: Path, *args: str, **env: str) -> tuple[int, str]:
+    (root / "marks").mkdir(exist_ok=True)
+    extra = {"HARNESS_CLAUDE": f'{tk.PY} "{(root / "tools/fake_claude.py").as_posix()}"',
+             "FAKE_MARKS": (root / "marks/claude.jsonl").as_posix(), "ANTHROPIC_API_KEY": "sk-should-be-removed"}
+    extra.update(env)
+    return tk.run_script(root, "ai_test.py", *args, **extra)
 
 
-def specs(root: Path) -> list[str]:
-    return sorted(p.name for p in (root / "tests" / "ai").glob("*.spec.ts")) if (root / "tests" / "ai").is_dir() else []
+def first(root: Path, **env: str) -> tuple[int, str]:
+    return run(root, "T-1", "--ticket-file", "ticket.txt", **env)
+
+
+def accept(root: Path) -> None:
+    tk.git(root, "add", FOLDER, check=True)
+    tk.git(root, "commit", "-q", "-m", "reviewed tests", check=True)
+
+
+def calls(root: Path) -> list[dict]:
+    p = root / "marks/claude.jsonl"
+    return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines()] if p.is_file() else []
 
 
 def report(root: Path) -> str:
@@ -148,310 +103,317 @@ def report(root: Path) -> str:
     return p.read_text(encoding="utf-8") if p.is_file() else ""
 
 
-def agent_ran(root: Path) -> bool:
-    return (root / "marks" / "agent.txt").is_file()
-
-
-def case(name: str, build, expect_rc: int, check) -> None:
-    """build(root) -> (rc, out). check(root, out) -> None when right, or a string saying what is wrong."""
+def case(name: str, body, expect_rc: int, **sandbox_over) -> None:
     root = None
     try:
-        root, (rc, out) = build()
-        wrong = check(root, out)
+        root = sandbox(**sandbox_over)
+        rc, out, wrong = body(root)
         ok = rc == expect_rc and wrong is None
-        results.add(name, ok, f"exit {rc}" + ("" if ok else f" (wanted {expect_rc}); {wrong or out.strip()[-300:]}"))
+        results.add(name, ok, f"exit {rc}" + ("" if ok else f" (wanted {expect_rc}); {wrong or out.strip()[-400:]}"))
     finally:
         if root is not None:
             tk.cleanup(root)
 
 
-def with_result(result: dict | None, *args: str, replay_rc: int = 0, ticket_file: bool = True, cfg: dict | None = None,
-                **env: str):
-    def build():
-        root = sandbox(replay_rc, **(cfg or {}))
-        return root, run(root, result, *args, ticket_file=ticket_file, **env)
-    return build
+def results_env(*rows) -> dict[str, str]:
+    return {"FAKE_RESULTS": json.dumps([list(r) for r in rows])}
 
 
-# ── the verdict belongs to the checks, not to the AI ─────────────────────────────────────────────────
-def saved_and_passed(root: Path, out: str) -> str | None:
-    if specs(root) != ["t-1-s1.ai.spec.ts"]:
-        return f"saved tests: {specs(root)}"
-    src = (root / "tests/ai/t-1-s1.ai.spec.ts").read_text(encoding="utf-8")
-    for want in ('await page.goto("/");', 'page.getByRole("button", { name: "Save" }).click();',
-                 'expect(page.getByTestId("toast")).toContainText("Saved");', "REVIEW BEFORE COMMITTING"):
-        if want not in src:
-            return f"saved test lacks: {want}"
-    rep = report(root)
-    if "Overall: **PASS**" not in rep or "background job" not in rep:
-        return "the report does not say PASS or drops what the plan did not cover"
-    return None
+OK1 = ("[AC1] saves", "ai/t-1/ac1.spec.ts", "passed")
+OK2 = ("[AC2] refuses empty", "ai/t-1/ac2.spec.ts", "passed")
 
 
-case("pass + a check that held + a clean replay: PASS, and the scenario is saved as a Playwright test",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK))), 0, saved_and_passed)
-
-case("the AI says pass but ran no check: BLOCKED — its opinion alone measures nothing",
-     with_result(agent_result(scn("S1", "pass", [act("click", target=SAVE)]))), 2,
-     lambda r, o: None if not specs(r) and "no check was run" in report(r) else "saved a test or did not say why")
-
-case("the AI says pass but its LAST check did not hold: BLOCKED",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK + [act("expect_visible", ok=False, target=SAVE)]))), 2,
-     lambda r, o: None if not specs(r) and "last check did not hold" in report(r) else "did not block on the broken check")
-
-case("the saved test fails when run again with no AI: BLOCKED, and the test is not kept",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)), replay_rc=1), 2,
-     lambda r, o: None if not specs(r) and "did not pass when run again with no AI" in report(r)
-     and list((r / EV / "T-1").glob("*/specs-rejected/*.spec.ts")) else "kept an unrepeatable test, or lost the rejected copy")
-
-case("the AI reports a failure backed by a failing check: FAIL (exit 1), nothing saved",
-     with_result(agent_result(scn("S1", "fail", [act("click", target=SAVE),
-                                                  act("expect_text", ok=False, target=SAVE, text="Saved")]))), 1,
-     lambda r, o: None if not specs(r) and "failing check: expect_text" in report(r) else "FAIL lacks its failing check")
-
-case("the AI reports a failure with NO failing check: still FAIL, and the report says it is unconfirmed",
-     with_result(agent_result(scn("S1", "fail", [act("click", target=SAVE)]))), 1,
-     lambda r, o: None if "NO failing check was recorded" in report(r) else "an unconfirmed failure is not labelled")
-
-case("one scenario passes and one is blocked: overall BLOCKED, the passing one is still saved",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK), scn("S2", None, [], blocked="no verdict within 30 steps"))), 2,
-     lambda r, o: None if specs(r) == ["t-1-s1.ai.spec.ts"] and "Overall: **BLOCKED**" in report(r) else "wrong overall")
-
-case("a failure outranks a block: overall FAIL",
-     with_result(agent_result(scn("S1", "blocked", []), scn("S2", "fail", [act("expect_visible", ok=False, target=SAVE)]))), 1,
-     lambda r, o: None if "Overall: **FAIL**" in report(r) else "wrong overall")
-
-case("the agent could not run (no SDK, bad key): BLOCKED with its reason",
-     with_result(agent_result(status="blocked", reason="the Claude API rejected the credentials (401).")), 2,
-     lambda r, o: None if "rejected the credentials" in report(r) else "the reason is lost")
-
-case("a plan with no scenarios: BLOCKED — an empty run is not a pass",
-     with_result(agent_result()), 2,
-     lambda r, o: None if "nothing was tested" in report(r) else "an empty plan was not blocked")
-
-# ── it refuses to start when it should ───────────────────────────────────────────────────────────────
-case("the application is on a host that is not allowed: refused before anything is sent to a model",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)), cfg={"harness.aiTest.baseUrl": "https://app.example.com"}), 2,
-     lambda r, o: None if not agent_ran(r) and "allowedHosts" in o else "the agent ran against a host that was not allowed")
-
-case("no ticket text (no --ticket-file, no ticketCommand): refused, the agent never runs",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)), ticket_file=False), 2,
-     lambda r, o: None if not agent_ran(r) and "no ticket" in o else "ran without a ticket")
-
-case("the application is not answering and there is no startCommand: BLOCKED",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)),
-                 cfg={"harness.aiTest.baseUrl": f"http://127.0.0.1:{free_port()}"}), 2,
-     lambda r, o: None if not agent_ran(r) and "not answering" in o else "ran against an application that is down")
+# ── write once, review, then rerun ───────────────────────────────────────────────────────────────────
+def first_run(root):
+    rc, out = first(root)
+    c = calls(root)
+    wrong = None
+    if [x["phase"] for x in c] != ["plan", "generate", "run"]:
+        wrong = f"phases {[x['phase'] for x in c]}"
+    elif not (root / FOLDER / "ac1.spec.ts").is_file() or "Overall: **NEW-TESTS**" not in report(root):
+        wrong = "no tests written, or not reported as waiting for review"
+    elif f"git add {FOLDER}" not in report(root):
+        wrong = "the report does not say how to accept the tests"
+    return rc, out, wrong
 
 
-def started_app():
-    port = free_port()
-    root = sandbox(**{"harness.aiTest.baseUrl": f"http://127.0.0.1:{port}",
-                      "harness.aiTest.startCommand": f"{tk.PY} -m http.server {port} --bind 127.0.0.1",
-                      "harness.aiTest.startTimeoutSeconds": "30"})
-    rc_out = run(root, agent_result(scn("S1", "pass", STEPS_OK)))
-    try:  # the command must also have stopped what it started
-        with socket.create_connection(("127.0.0.1", port), timeout=1):
-            tk.put(root, "marks/still-up.txt", "x")
-    except OSError:
-        pass
-    return root, rc_out
+case("first run: Claude Code plans, writes and runs the tests; they wait for review (NEW-TESTS, exit 2)", first_run, 2)
 
 
-case("startCommand: the application is started for the run and stopped afterwards",
-     started_app, 0,
-     lambda r, o: None if agent_ran(r) and not (r / "marks/still-up.txt").exists() else "not started, or left running")
-
-# ── secrets and plan-only ────────────────────────────────────────────────────────────────────────────
-def key_stays_out(root: Path, out: str) -> str | None:
-    if "key=yes" not in (root / "marks/agent.txt").read_text(encoding="utf-8"):
-        return "the key did not reach the agent"
-    leaked = [p.name for p in (root / "qa-evidence").rglob("*") if p.is_file()
-              and SECRET in p.read_text(encoding="utf-8", errors="replace")]
-    return f"the key was written to {leaked}" if leaked or SECRET in out else None
+def rerun_pass(root):
+    first(root)
+    accept(root)
+    (root / "marks/claude.jsonl").unlink()
+    rc, out = run(root, "T-1")
+    c = calls(root)
+    return rc, out, None if [x["phase"] for x in c] == ["run"] and "Overall: **PASS**" in report(root) else \
+        f"phases {[x['phase'] for x in c]}, or not PASS"
 
 
-case("apiKeyCommand: the key reaches the agent's environment and is written nowhere",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)), cfg={"harness.aiTest.apiKeyCommand": f"echo {SECRET}"}), 0,
-     key_stays_out)
-
-case("apiKeyCommand that fails: BLOCKED, and its output is not echoed",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)),
-                 cfg={"harness.aiTest.apiKeyCommand": f"echo {SECRET}; exit 3"}), 2,
-     lambda r, o: None if not agent_ran(r) and SECRET not in o and SECRET not in report(r) else "leaked or ran")
-
-case("--plan-only: the plan is written, nothing is tested, and the report says so",
-     with_result(agent_result(), "--plan-only", cfg={"harness.aiTest.baseUrl": f"http://127.0.0.1:{free_port()}"}), 0,
-     lambda r, o: None if "planOnly=True" in (r / "marks/agent.txt").read_text(encoding="utf-8")
-     and "Nothing was tested" in report(r) and "PLAN-ONLY" in report(r) else "plan-only claimed more than a plan")
+case("reviewed tests: only rerun, no new tests written, every criterion passes: PASS", rerun_pass, 0)
 
 
-# ── project hooks: prepareCommand, sessionStorageFile, testImport ────────────────────────────────────
-case("prepareCommand fails (for example the sign-in could not be refreshed): BLOCKED, the agent never runs",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)), cfg={"harness.aiTest.prepareCommand": "exit 4"}), 2,
-     lambda r, o: None if not agent_ran(r) and "prepareCommand failed (exit 4)" in report(r) else "ran after a failed prepare")
-
-case("sessionStorageFile is missing: BLOCKED — a signed-out browser would test the login page",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)), cfg={"harness.aiTest.sessionStorageFile": "auth/none.json"}), 2,
-     lambda r, o: None if not agent_ran(r) and "does not exist" in report(r) else "ran without the session")
-
-case("sessionStorageFile that is not a JSON object of strings: BLOCKED",
-     lambda: (lambda root: (root, (tk.put(root, "auth/s.json", '{"a": 1}'),
-                                   run(root, agent_result(scn("S1", "pass", STEPS_OK))))[1]))(
-         sandbox(**{"harness.aiTest.sessionStorageFile": "auth/s.json"})), 2,
-     lambda r, o: None if not agent_ran(r) and "is not usable" in report(r) else "accepted a bad session file")
-
-case("testImport: the saved test imports the project's own fixtures",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)),
-                 cfg={"harness.aiTest.testImport": "import { test, expect } from '../../src/fixtures/test';"}), 0,
-     lambda r, o: None if "from '../../src/fixtures/test';" in (r / "tests/ai/t-1-s1.ai.spec.ts").read_text(encoding="utf-8")
-     else "the configured import was not used")
-
-case("testImport that is not an import line: refused before anything runs",
-     with_result(agent_result(scn("S1", "pass", STEPS_OK)), cfg={"harness.aiTest.testImport": "require('x')"}), 2,
-     lambda r, o: None if not agent_ran(r) and "must be one import line" in o else "accepted a bad import")
+def rerun_fail(root):
+    first(root)
+    accept(root)
+    rc, out = run(root, "T-1", **results_env(OK1, ("[AC2] refuses empty", "ai/t-1/ac2.spec.ts", "failed")))
+    return rc, out, None if "| **AC2**" in report(root) and "| FAIL |" in report(root) else "AC2 not reported as FAIL"
 
 
-def base_sends_only_commits() -> None:
-    root = sandbox()
-    try:
-        tk.git(root, "checkout", "-q", "-b", "ticket", check=True)
-        tk.stage(root, "src/feature.ts", "export const feature = 1;\n")
-        tk.git(root, "commit", "-q", "-m", "ticket work", check=True)
-        tk.put(root, "src/unrelated.ts", "export const local = 'not part of the ticket';\n")
-        tk.git(root, "add", "-N", "src/unrelated.ts", check=True)
-        tk.put(root, "src/a.ts", "export const a = 99; // uncommitted local edit\n")
-        with_base = ai_test.code_change(root, "base")
-        without = ai_test.code_change(root, None)
-        ok = (with_base[0] == ["src/feature.ts"] and "unrelated" not in with_base[1] and "a = 99" not in with_base[1]
-              and "src/a.ts" in without[0])
-        results.add("--base sends only what the branch committed; unrelated uncommitted edits stay on the machine", ok,
-                    f"with --base {with_base[0]}, without {without[0]}")
-    finally:
-        tk.cleanup(root)
+case("a test fails: its criterion FAILS and so does the run", rerun_fail, 1)
 
 
-base_sends_only_commits()
+def claude_says_pass(root):
+    first(root)
+    accept(root)
+    rc, out = run(root, "T-1", FAKE_ANSWER="All tests passed.",
+                  **results_env(OK1, ("[AC2] refuses empty", "ai/t-1/ac2.spec.ts", "failed")))
+    return rc, out, None if "Overall: **FAIL**" in report(root) else "Claude Code's own summary decided the verdict"
 
 
-def skip_without_code(with_code: bool):
-    def build():
-        root = sandbox()
-        tk.git(root, "checkout", "-q", "-b", "ticket", check=True)
-        tk.stage(root, "src/feature.ts" if with_code else "docs/notes.md", "export const f = 1;\n")
-        tk.git(root, "commit", "-q", "-m", "work", check=True)
-        return root, run(root, agent_result(scn("S1", "pass", STEPS_OK)), "--base", "base", "--skip-without-code",
-                         ticket_file=False)
-    return build
+case("Claude Code says 'all passed' but Playwright's file says a test failed: FAIL", claude_says_pass, 1)
 
 
-case("--skip-without-code on a docs-only change: SKIPPED (exit 0), no ticket fetched, no model called",
-     skip_without_code(False), 0,
-     lambda r, o: None if not agent_ran(r) and "Overall: **SKIPPED**" in report(r) and "not a pass" in report(r)
-     else "ran, or did not record the skip")
-
-case("--skip-without-code on a code change: it still runs (here: refused for want of a ticket, never skipped)",
-     skip_without_code(True), 2,
-     lambda r, o: None if "no ticket" in o and "SKIPPED" not in o else "skipped a real code change")
-
-
-# ── the saved test's code ────────────────────────────────────────────────────────────────────────────
-def codegen() -> None:
-    got = [
-        ai_test.locator({"by": "role", "value": "button", "name": 'Say "hi"', "exact": True, "nth": 1}),
-        ai_test.locator({"by": "label", "value": "Name"}),
-        ai_test.locator({"by": "css", "value": "#a > b"}),
-        ai_test.statement(act("navigate", url="http://localhost:3000/a/b?x=1#h"), "http://localhost:3000", True),
-        ai_test.statement(act("navigate", url="http://localhost:3000/a"), "http://localhost:3000", False),
-        ai_test.statement(act("expect_url", contains="/plans?id=1"), "http://localhost:3000", True),
-        ai_test.statement(act("press", key="Enter"), "http://localhost:3000", True),
-        ai_test.statement(act("set_checked", target={"by": "label", "value": "Agree"}, checked=True), "", True),
-    ]
-    want = [
-        'page.getByRole("button", { name: "Say \\"hi\\"", exact: true }).nth(1)',
-        'page.getByLabel("Name")',
-        'page.locator("#a > b")',
-        'await page.goto("/a/b?x=1#h");',
-        'await page.goto("http://localhost:3000/a");',
-        'await expect(page).toHaveURL(new RegExp("\\\\/plans\\\\?id=1"));',
-        'await page.keyboard.press("Enter");',
-        'await page.getByLabel("Agree").setChecked(true);',
-    ]
-    bad = [f"{g!r} != {w!r}" for g, w in zip(got, want) if g != w]
-    results.add("saved test code: locators, quoting, same-site paths and the address check are written correctly",
-                not bad, "8 forms" if not bad else bad[0])
+def blocked_case(rows, needle):
+    def body(root):
+        first(root)
+        accept(root)
+        rc, out = run(root, "T-1", **results_env(*rows))
+        return rc, out, None if needle in report(root) and "Overall: **BLOCKED**" in report(root) else f"wanted '{needle}'"
+    return body
 
 
-codegen()
+case("a criterion with no test: BLOCKED", blocked_case([OK1, ("[AC1] also saves", "ai/t-1/ac2.spec.ts", "passed")],
+                                                        "no test covers it"), 2)
+case("a skipped test: BLOCKED", blocked_case([OK1, ("[AC2] refuses empty", "ai/t-1/ac2.spec.ts", "skipped")],
+                                              "a test was skipped"), 2)
+case("a test without a known [ACn] tag: BLOCKED",
+     blocked_case([OK1, OK2, ("checks something else", "ai/t-1/ac2.spec.ts", "passed")], "has no tag"), 2)
+case("a test file that did not run: BLOCKED", blocked_case([OK1], "did not run"), 2)
 
 
-# ── the real agent loop, with a scripted model and a fake browser ────────────────────────────────────
-def turn(*blocks: dict, stop: str = "tool_use") -> dict:
-    return {"content": list(blocks), "stop_reason": stop, "usage": {"input_tokens": 10, "output_tokens": 5}}
+def no_results(root):
+    first(root)
+    accept(root)
+    rc, out = run(root, "T-1", FAKE_NO_RESULTS="1")
+    return rc, out, None if "no result file" in report(root) else "ran without a result file"
 
 
-def call(i: int, name: str, **inp) -> dict:
-    return {"type": "tool_use", "id": f"t{i}", "name": name, "input": inp}
+case("Playwright wrote no result file: BLOCKED", no_results, 2)
 
 
-PLAN = turn(call(0, "submit_plan", scenarios=[{"id": "S1", "title": "save", "steps": "click Save", "expected": "Saved"}],
-                 not_covered=[]))
+def unreviewed(root):
+    first(root)
+    (root / "marks/claude.jsonl").unlink()
+    rc, out = run(root, "T-1")
+    return rc, out, None if not calls(root) and "have not been reviewed" in out else "unreviewed tests were run"
 
 
-def real_agent(name: str, turns: list[dict], expect_rc: int, check, **cfg: str) -> None:
-    if not shutil.which("node"):
-        results.add(name, None, "node is not installed")
-        return
-
-    def build():
-        root = sandbox(**cfg)
-        tk.put(root, "marks/model.json", json.dumps(turns))
-        tk.put(root, "marks/browser.mjs", FAKE_BROWSER)
-        return root, run(root, None, HARNESS_AI_MODEL_SCRIPT=(root / "marks/model.json").as_posix(),
-                         HARNESS_AI_BROWSER_MODULE=(root / "marks/browser.mjs").as_posix())
-    case(name, build, expect_rc, check)
+case("tests written but not added to git: BLOCKED, and Claude Code is not even started", unreviewed, 2)
 
 
-def loop_record(root: Path) -> dict:
-    return json.loads(next((root / EV / "T-1").glob("*/agent-result.json")).read_text(encoding="utf-8"))
+def edited_after_review(root):
+    first(root)
+    accept(root)
+    tk.put(root, f"{FOLDER}/ac1.spec.ts", "// changed after review\n")
+    rc, out = run(root, "T-1")
+    return rc, out, None if "have not been reviewed" in out else "an edited test counted without review"
 
 
-def loop_ok(root: Path, out: str) -> str | None:
-    s = loop_record(root)["scenarios"][0]
-    kinds = [(a["tool"], a["ok"]) for a in s["actions"]]
-    if kinds != [("navigate", False), ("click", False), ("click", True), ("expect_text", True)]:
-        return f"recorded steps: {kinds}"
-    if "outside the application" not in (s["actions"][0]["error"] or ""):
-        return "leaving the application was not refused"
-    src = (root / "tests/ai/t-1-s1.ai.spec.ts").read_text(encoding="utf-8")
-    if "evil.example" in src or '"missing"' in src:
-        return "a step that did not work was written into the saved test"
-    return None if loop_record(root)["usage"]["requests"] == 3 and s["screenshot"] else "usage or screenshot missing"
+case("a reviewed test edited afterwards and not re-added: BLOCKED", edited_after_review, 2)
 
 
-real_agent("agent loop: steps run in order, a failed step is recorded and left out of the saved test, "
-           "and the browser may not leave the application",
-           [PLAN,
-            turn(call(1, "navigate", url="https://evil.example/steal"),
-                 call(2, "click", target={"by": "text", "value": "missing"}),
-                 call(3, "click", target=SAVE),
-                 call(4, "expect_text", target={"by": "testid", "value": "toast"}, text="Saved")),
-            turn(call(5, "finish", verdict="pass", reason="the Saved message appeared"))],
-           0, loop_ok)
+def regenerate(root):
+    first(root)
+    accept(root)
+    (root / "marks/claude.jsonl").unlink()
+    rc, out = run(root, "T-1", "--regenerate", "--ticket-file", "ticket.txt")
+    return rc, out, None if [x["phase"] for x in calls(root)] == ["plan", "generate", "run"] else "did not regenerate"
 
-real_agent("agent loop: the step limit is reached with no verdict: BLOCKED",
-           [PLAN, turn(call(1, "click", target=SAVE))], 2,
-           lambda r, o: None if "no verdict within 1 steps" in report(r) and not specs(r) else "ran past the step limit",
-           **{"harness.aiTest.maxSteps": "1"})
 
-real_agent("agent loop: the model declines the request: BLOCKED, never a pass",
-           [PLAN, {"content": [], "stop_reason": "refusal", "stop_details": {"category": "cyber"}, "usage": {}}], 2,
-           lambda r, o: None if "declined the request (cyber)" in report(r) else "a refusal was not reported")
+case("--regenerate writes the tests again (and they wait for review again)", regenerate, 2)
 
-real_agent("agent loop: the model stops without calling finish, twice: BLOCKED",
-           [PLAN, turn({"type": "text", "text": "Looks fine."}, stop="end_turn"),
-            turn({"type": "text", "text": "Done."}, stop="end_turn")], 2,
-           lambda r, o: None if "stopped without calling finish" in report(r) else "a missing verdict was not blocked")
+
+# ── Claude Code: plan seat, limits ───────────────────────────────────────────────────────────────────
+def limits(root):
+    rc, out = first(root)
+    c = calls(root)
+    gen = next(x for x in c if x["phase"] == "generate")
+    run_ = next(x for x in c if x["phase"] == "run")
+    deny = json.loads(gen["settings"])["permissions"]["deny"]
+    wrong = None
+    if any(x["apiKey"] for x in c):
+        wrong = "ANTHROPIC_API_KEY reached Claude Code"
+    elif "Write(tests/ai/t-1/**)" not in gen["tools"] or "Write(**" in gen["tools"] or gen["tools"].count("Write(") != 1:
+        wrong = f"writes not limited to the ticket folder: {gen['tools']}"
+    elif run_["tools"] != "Bash(npx playwright test tests/ai/t-1 --reporter=list,json)":
+        wrong = f"the run may do more than the one command: {run_['tools']}"
+    elif not any(".env" in d for d in deny) or not any(".auth" in d for d in deny):
+        wrong = f"secrets are not denied: {deny}"
+    elif not all(Path(x["cwd"]).name == "e2e" for x in c):
+        wrong = "Claude Code did not run in the Playwright folder"
+    return rc, out, wrong
+
+
+case("Claude Code gets no API key, writes only the ticket's folder, runs only the one command, cannot read secrets",
+     limits, 2)
+
+
+def api_signin(root):
+    rc, out = first(root, FAKE_AUTH="apiKey")
+    return rc, out, None if not [x for x in calls(root) if x["phase"] != "other"] and "not signed in with a Claude plan" in out \
+        else "ran without a Claude plan sign-in"
+
+
+case("Claude Code signed in with an API key instead of a Claude plan: refused, nothing runs", api_signin, 2)
+
+
+def no_agents(root):
+    rc, out = first(root)
+    return rc, out, None if "init-agents" in out and not calls(root) else "ran without Playwright's agents set up"
+
+
+case("Playwright's test agents not set up: refused, with the command to set them up", no_agents, 2, agents=False)
+
+
+def bad_host(root):
+    rc, out = first(root)
+    return rc, out, None if "allowedHosts" in out and not calls(root) else "tested a host that is not allowed"
+
+
+case("an application host that is not allowed: refused before anything runs", bad_host, 2,
+     **{"harness.aiTest.baseUrl": "https://qa.example.com"})
+
+
+def app_down(root):
+    rc, out = first(root)
+    return rc, out, None if "not answering" in out and not [x for x in calls(root) if x["phase"] != "other"] else "ran with the app down"
+
+
+case("the application is not answering and there is no startCommand: BLOCKED", app_down, 2,
+     **{"harness.aiTest.baseUrl": f"http://127.0.0.1:{free_port()}"})
+
+
+def planner_no_acs(root):
+    rc, out = first(root, FAKE_PLAN="# a plan without a criteria list\n")
+    return rc, out, None if "no acceptance criteria" in report(root) else "a plan without criteria was used"
+
+
+case("the planner wrote no acceptance-criteria list: BLOCKED", planner_no_acs, 2)
+
+
+# ── the commit hook ──────────────────────────────────────────────────────────────────────────────────
+def hook(root: Path, **env: str) -> tuple[int, str]:
+    (root / "marks").mkdir(exist_ok=True)
+    extra = {"HARNESS_CLAUDE": f'{tk.PY} "{(root / "tools/fake_claude.py").as_posix()}"',
+             "FAKE_MARKS": (root / "marks/claude.jsonl").as_posix()}
+    extra.update(env)
+    return tk.run_script(root, "precommit.py", **extra)
+
+
+def ready_branch(root: Path) -> None:
+    tk.git(root, "checkout", "-q", "-b", "feat/T-1-thing", check=True)
+    first(root)
+    accept(root)
+    tk.stage(root, "src/a.ts", "export const a = 5;\n")
+
+
+def hook_pass(root):
+    ready_branch(root)
+    rc, out = hook(root)
+    rec = json.loads(next((root / "qa-evidence").glob("*.json")).read_text(encoding="utf-8"))
+    names = [c["name"] for c in rec["controls"]]
+    return rc, out, None if names[-1] == "ai-test" and rec["overall"] == "PASS" else f"controls {names}, overall {rec['overall']}"
+
+
+case("commit hook: script controls pass, then the AI test passes: the commit may go ahead", hook_pass, 0,
+     **{"harness.aiTest.onCommit": "true"})
+
+
+def hook_ai_fail(root):
+    ready_branch(root)
+    rc, out = hook(root, **results_env(OK1, ("[AC2] refuses empty", "ai/t-1/ac2.spec.ts", "failed")))
+    return rc, out, None if "ai-test" in out or rc == 1 else "the AI failure did not stop the commit"
+
+
+case("commit hook: the AI test fails: the commit is blocked", hook_ai_fail, 1, **{"harness.aiTest.onCommit": "true"})
+
+
+def hook_script_fails_first(root):
+    ready_branch(root)
+    cfg = (root / "qa.config.yaml").read_text(encoding="utf-8")
+    import re
+    tk.put(root, "qa.config.yaml", re.sub(r"^harness\.mutation\.changedCommand:.*$",
+                                         f"harness.mutation.changedCommand: {tk.FAKE_CMD} mutation 4 6", cfg, flags=re.M))
+    tk.git(root, "add", "qa.config.yaml", check=True)
+    (root / "marks/claude.jsonl").unlink()
+    rc, out = hook(root)
+    return rc, out, None if not calls(root) else "the AI ran although a script control failed"
+
+
+case("commit hook: a script control fails: the AI test is not started", hook_script_fails_first, 1,
+     **{"harness.aiTest.onCommit": "true"})
+
+
+def hook_no_ticket(root):
+    first(root)
+    accept(root)
+    tk.stage(root, "src/a.ts", "export const a = 5;\n")
+    rc, out = hook(root)
+    return rc, out, None if "no ticket id in the branch" in out else "ran without a ticket id"
+
+
+case("commit hook: no ticket id in the branch name: blocked, saying why", hook_no_ticket, 2,
+     **{"harness.aiTest.onCommit": "true"})
+
+
+def hook_unstaged(root):
+    ready_branch(root)
+    tk.put(root, "src/feature.ts", "export const notStaged = 1;\n")
+    tk.git(root, "add", "-N", "src/feature.ts", check=True)
+    rc, out = hook(root)
+    return rc, out, None if "not staged" in out else "tested a working folder that differs from the commit"
+
+
+case("commit hook: code changes that are not staged: blocked (the app would test other code)", hook_unstaged, 2,
+     **{"harness.aiTest.onCommit": "true"})
+
+
+def hook_off(root):
+    ready_branch(root)
+    (root / "marks/claude.jsonl").unlink()
+    rc, out = hook(root)
+    return rc, out, None if not calls(root) else "the AI ran although onCommit is off"
+
+
+case("commit hook: onCommit not switched on: no AI test, script controls only", hook_off, 0)
+
+
+def hook_skip(root):
+    ready_branch(root)
+    (root / "marks/claude.jsonl").unlink()
+    rc, out = hook(root, HARNESS_AI_SKIP="1")
+    rec = json.loads(next((root / "qa-evidence").glob("*.json")).read_text(encoding="utf-8"))
+    row = rec["controls"][-1]
+    return rc, out, None if not calls(root) and row["verdict"] == "SKIPPED" and "Not a pass" in row["detail"] else "skip not recorded"
+
+
+case("commit hook: HARNESS_AI_SKIP=1 lets the commit through, recorded as SKIPPED (not a pass)", hook_skip, 0,
+     **{"harness.aiTest.onCommit": "true"})
+
+
+# ── parsing ──────────────────────────────────────────────────────────────────────────────────────────
+def parsing() -> None:
+    root = Path(os.environ.get("TEMP", "/tmp")) / "ai-test-parse.md"
+    root.write_text("# Plan\n## Acceptance criteria\n- AC1: saves a name\n* **AC2**: refuses empty\n- AC1: duplicate\n"
+                    "Text mentioning AC3: not a list line\n", encoding="utf-8")
+    acs = ai_test.criteria(root)
+    root.unlink()
+    ok = acs == [("AC1", "saves a name"), ("AC2", "refuses empty")]
+    results.add("plan parsing: criteria lines are read once each, prose is ignored", ok, str(acs))
+
+
+parsing()
 
 server.shutdown()
 sys.exit(results.finish("harness ai-test fault injection", "ai-test"))

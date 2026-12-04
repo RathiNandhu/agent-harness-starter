@@ -1,133 +1,105 @@
-# `harness ai-test` — Claude tests one ticket in a real browser
+# AI ticket test — Claude Code and Playwright's own test agents
 
 ```
-harness ai-test <TICKET-ID> [--ticket-file <path>] [--base <ref>] [--plan-only] [--headed]
+harness ai-test <TICKET-ID> [--ticket-file <path>] [--regenerate]
 ```
 
-One command, run by hand, once per ticket:
+Or on every code commit, after the script controls pass (`harness.aiTest.onCommit: true`):
 
-1. reads the ticket and the code change
-2. Claude writes a plan: the scenarios to test, and what it cannot test through the screen
-3. Playwright carries out each scenario in a real browser, one step at a time, as Claude directs
-4. the harness gives each scenario a verdict **from the checks Playwright ran**
-5. each passing scenario is saved as a normal Playwright test and **run again with no AI**; only a
-   test that passes that replay is kept
-6. a report, screenshots and logs go to `qa-evidence/ai-test/<TICKET>/<time>/`
+```
+git commit
+  1. harness check: mutation, property-based, fault injection, lint ── FAIL → blocked, no AI
+  2. ticket id from the branch name (harness.aiTest.ticketPattern), app started, sign-in prepared
+  3. Claude Code + Playwright's test agents:
+       Planner   → scenarios from each acceptance criterion, saved as plan.md
+       Generator → one Playwright test per scenario, titled [AC1] ..., [AC2] ...
+       Run       → Claude Code runs the tests with Playwright
+  4. the verdict per criterion, from Playwright's own result file
+  5. report and screenshots in qa-evidence/ai-test/<TICKET>/<time>/
+```
 
-It is separate from `harness check`. The commit gate is unchanged and calls no AI.
+## Write once, review, then rerun
 
-## Who decides what
-
-| | Decides | Does not decide |
+| Run | What happens | Exit |
 |---|---|---|
-| Claude | what to test, which steps to take | the verdict |
-| Playwright | whether each step and each check worked | what to test |
-| The harness (script) | PASS / FAIL / BLOCKED | — |
+| The ticket has no tests yet | Planner, Generator, Run. The result is shown, and the run stops as **NEW-TESTS**: read the tests, `git add` the folder, run again | 2 |
+| Tests exist but are not added to git (or edited since) | Stops: only reviewed tests count. Claude Code is not started | 2 |
+| Reviewed tests | Run only: Claude Code runs the saved tests | 0 / 1 / 2 |
+| `--regenerate` | Writes the tests again from scratch; they wait for review again | 2 |
 
-A scenario is **PASS** only when all four hold: Claude reported a pass; at least one `expect_*` check
-was run by Playwright and held; the last check it ran held; and the saved test passes when replayed by
-script. Short of that it is **BLOCKED**, never PASS.
+## The verdict
 
-**FAIL** means Claude reached the feature and it behaved differently from the ticket. The report says
-whether a failing check backs that up or it is Claude's reading of the screen only. A person confirms
-it is a real defect.
+From Playwright's JSON result file for that run, never from what Claude Code says:
 
-Exit codes: `0` every scenario passed (or `--plan-only`) · `1` a scenario failed · `2` something could
-not be judged.
+- a criterion **PASSES** when it has at least one test and all its tests passed;
+- it **FAILS** when any of its tests failed;
+- it is **BLOCKED** when it has no test, or a test was skipped;
+- a test without a known `[ACn]` tag, a test file that did not run, or no result file → **BLOCKED**.
 
-## The saved tests
+Overall: FAIL if any criterion failed, else BLOCKED if anything was blocked, else PASS. The criteria
+list is in `plan.md` (lines `- AC1: ...`), committed with the tests, so a second model can later answer
+the same questions.
 
-Passing scenarios are written to `harness.aiTest.specDir` (default `<playwrightDir>/tests/ai/`) as
-`<ticket>-<scenario>.ai.spec.ts`, **uncommitted**. Read them before committing: an AI chose the steps
-and the checks, and a check can pass for the wrong reason. Once committed they are ordinary tests: they
-run by script, with no AI, wherever the rest of the suite runs.
+## Claude Code, not an API key
 
-Only steps that worked are written. Steps that did not work were Claude finding its way; the replay is
-what proves the remaining steps stand on their own.
+The `claude` command runs with the developer's Claude Code sign-in. `ANTHROPIC_API_KEY` and
+`ANTHROPIC_AUTH_TOKEN` are removed from its environment, and the run is refused unless
+`claude auth status` reports a claude.ai sign-in. Nothing is billed to an API account; the run uses the
+seat's normal allowance.
 
-## Set up
+| What Claude Code may do | |
+|---|---|
+| Read | the project, except `harness.aiTest.denyRead` (default: `.env` files, `.auth/`, `.auth-local/`) |
+| Browser | Playwright's own tool server (`.mcp.json` from `init-agents`) |
+| Write | only the ticket's test folder |
+| Run | exactly one command: `npx playwright test <ticket folder> <runArgs> --reporter=list,json` |
 
-1. In the folder where Playwright is installed: `npm install --save-dev @anthropic-ai/sdk`
-2. Credentials, one of:
-   - `harness.aiTest.apiKeyCommand`: a command that prints the key from a secret store, for example
-     AWS Secrets Manager or SSM Parameter Store. The key goes to the agent's environment only and is
-     written nowhere.
-   - `ant auth login` (browser sign-in), or `ANTHROPIC_API_KEY` set in your shell.
+It cannot change the application.
 
-   **Never put a key in `qa.config.yaml` or any other file in the project.**
-3. In `qa.config.yaml`:
+## Set up (once per project)
+
+1. In the Playwright folder: `npx playwright init-agents --loop=claude --project=<project>` (adds
+   `.claude/agents/` and `.mcp.json`). Make the seed test (`harness.aiTest.seed`) open the app signed
+   in, the way the project's own tests do.
+2. In `qa.config.yaml`:
 
 ```yaml
 harness.aiTest.baseUrl: http://localhost:3000
 harness.aiTest.playwrightDir: e2e
-harness.aiTest.storageState: e2e/.auth/user.json
+harness.aiTest.seed: tests/seed.spec.ts
+harness.aiTest.env: PLAYWRIGHT_BASE_URL=http://localhost:3000
+harness.aiTest.runArgs: --project=chromium
 harness.aiTest.ticketCommand: ./scripts/print-ticket.sh {ticket}
-harness.aiTest.replayCommand: npx playwright test {spec} --project=chromium
-harness.aiTest.startCommand: npm run dev
+harness.aiTest.ticketPattern: PROJ-[0-9]+
+harness.aiTest.startCommand: npm run preview
+harness.aiTest.onCommit: true
 ```
 
-Every key is described in [qa.config.schema.json](../qa.config.schema.json).
-
-**Signing in.** Give the browser a saved session (`storageState`) made by the project's own login
-setup. Claude is never given a password. If the app keeps its sign-in in sessionStorage, also set
-`sessionStorageFile` (Playwright's storageState does not carry sessionStorage). `prepareCommand` can
-refresh the saved session before each run, and `testImport` makes saved tests use the project's own
-fixtures, so they sign in the same way the rest of the suite does.
-
-**The ticket.** This kit knows nothing about any tracker. `ticketCommand` is the project's own command
-that prints the ticket and its acceptance criteria; or pass `--ticket-file`.
+Every key is in [qa.config.schema.json](../qa.config.schema.json).
 
 ## What leaves the machine
 
-The ticket text, the code change, and an outline of every page the browser visits are sent to the
-model provider. Therefore:
+The ticket text and whatever Claude Code reads (code, page contents) go to Anthropic under the
+developer's Claude Code plan. Any host not in `harness.aiTest.allowedHosts` (default
+`localhost,127.0.0.1`) is refused. Point it only at environments with synthetic data, and get the
+approval your organisation requires.
 
-- The command refuses to run unless the application's host is in `harness.aiTest.allowedHosts`
-  (default: `localhost,127.0.0.1`). Add a host only for an environment that holds **synthetic data**.
-- Never point it at production, or at any environment holding real personal or health data.
-- Get the approval your organisation requires for sending source code to a model provider before the
-  first run.
+## Limits
 
-## Cost and limits
+- **New tests need a person.** A test can check the wrong thing; the review step is there for that.
+- **Writing is not repeatable.** Two `--regenerate` runs can produce different tests. Once reviewed,
+  the tests are fixed.
+- **Time.** A first run (plan, write, run) took about 3 minutes on a small page; reruns take seconds
+  plus the app build. A commit that triggers it waits for all of it.
+- **Bypass.** `HARNESS_AI_SKIP=1 git commit` records the AI test as SKIPPED (not a pass);
+  `--no-verify` skips the whole hook.
 
-- Every run costs model usage. `maxScenarios` (default 6) and `maxSteps` (default 30 model turns per
-  scenario) cap it; the report prints the tokens used.
-- **It is not repeatable.** An AI driving a browser can reach a different answer on two runs of the
-  same code. That is why the result is advisory and the saved, replayed tests are the durable output.
-- A saved test proves the steps replay. It does not prove the check is the right one. Review it.
-- Scenarios Claude left out are listed under "Not covered" in the report. They still need testing.
-- A page outline longer than about 9,000 characters is cut before the model sees it, and a code change
-  longer than 60,000 characters is cut too. The model is told when that happens.
-- The browser may not navigate outside the application's own site.
+## Pull requests
+
+`harness pr-record` / `harness pr-verify` record the result for a pull request and let the pipeline
+check it belongs to that code. The record is self-reported: it catches a stale record, not a forged one.
 
 ## Self-test
 
-`harness selftest` runs `tools/harness/test_ai_test.py`: 30 cases that hand the real judging code a
-record of what an AI "did" and assert the verdict, with no model call and no browser. The agent-loop
-cases need `node`.
-
-## Pull requests: record on the developer's machine, check in the pipeline
-
-```
-harness pr-record <TICKET-ID> --base origin/dev [--ticket-file ticket.txt]
-```
-
-Run on the ticket's branch with everything committed. It refuses if any product source or test file
-has uncommitted changes, then runs `harness check --base`, and only if that passes, `harness ai-test`.
-It writes `qa-results/<TICKET>.json` and `.md`: the commit the tests ran on, both verdicts, scenario
-titles and saved-test paths. No screenshots, page text, logs or ticket text go into it. Commit the
-record together with the saved tests, then raise the pull request.
-
-```
-harness pr-verify --ticket <TICKET-ID> --head <commit> --base origin/<destination>
-```
-
-The pipeline's check: no build, no model, no secrets. It reads the record from the commit under test
-and refuses it when it is missing, not PASS (SKIPPED for a change with no code), for a commit that is
-no longer on the branch, or when the branch's own commits since then changed anything other than the
-record and the saved tests. Commits that came from the destination branch are not counted, so a
-pipeline that tests a merge of the destination into the pull request still works.
-
-**The record is self-reported.** Binding it to a commit catches a stale record, not a forged one. What
-a pipeline can check for itself is the replay of the saved tests and a second, independent model run.
-Rebasing or squashing the branch after recording makes the record stale: run `pr-record` again.
+`tools/harness/test_ai_test.py` (26 cases) and `tools/harness/test_pr_record.py` (13 cases) use a
+stand-in for `claude`: no model, no browser.

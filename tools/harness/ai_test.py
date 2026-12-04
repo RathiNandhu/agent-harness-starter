@@ -1,34 +1,40 @@
 #!/usr/bin/env python3
-"""harness ai-test <TICKET-ID> — Claude tests one ticket through a real browser, and this file judges it.
+"""harness ai-test <TICKET-ID> — Claude Code and Playwright's own test agents test one ticket.
 
-    1. read the ticket and the code change
-    2. Claude writes a plan (scenarios)                       ai_agent.mjs
-    3. Playwright carries out each scenario, step by step      ai_agent.mjs
-    4. THIS FILE gives each scenario a verdict from the checks Playwright ran
-    5. each passing scenario is written as a normal Playwright test and RUN AGAIN WITH NO AI;
-       only a test that passes that replay is kept
-    6. a report and the evidence go to qa-evidence/ai-test/<TICKET>/<time>/
+    1. the acceptance criteria come from the ticket
+    2. Claude Code runs Playwright's Planner agent: scenarios for each criterion, saved as plan.md
+    3. Claude Code runs Playwright's Generator agent: one Playwright test per scenario, tagged [ACn]
+    4. Claude Code runs the tests with Playwright
+    5. THIS FILE reads Playwright's own result file and gives the verdict per criterion
+    6. a report, with each test's screenshot, goes to qa-evidence/ai-test/<TICKET>/<time>/
 
-WHO DECIDES WHAT. Claude chooses what to test and how to click through it. It does not give the
-verdict. A scenario is PASS only when (a) Claude reported a pass, (b) at least one `expect_*` check was
-run by Playwright and held, (c) the last check it ran held, and (d) the saved test passes when run
-again by script. Anything short of that is BLOCKED, never PASS. FAIL means Claude reached the feature
-and it behaved differently from the ticket; the report says whether a failing check backs that up.
+WRITE ONCE, THEN RERUN. Steps 2 and 3 happen only when the ticket has no tests yet (or with
+--regenerate). New tests are run once so the report shows their result, and then the command stops
+with "review the new tests and git add them": a person reads what the AI wrote before it counts. From
+then on, every run only reruns the tests that are in the index.
 
-THIS IS NOT THE COMMIT GATE. `harness check` is unchanged and calls no AI. This command is run once
-per ticket, by hand, and its result is advisory: an AI driving a browser can reach a different answer
-on two runs of the same code. The durable output is the saved test files, which a person reviews and
-commits; from then on they run by script like any other test.
+WHO DECIDES WHAT. Claude Code chooses the scenarios, writes the tests and starts the run. The verdict
+comes from Playwright's result file, never from what Claude Code says about it:
+  - a criterion PASSES when it has at least one test and all its tests passed;
+  - it FAILS when any of its tests failed;
+  - it is BLOCKED when it has no test, or a test was skipped, or a test carries no known [ACn] tag.
+Overall: FAIL if any criterion failed, else BLOCKED if any was blocked, else PASS.
 
-WHAT LEAVES THE MACHINE. The ticket text, the code change, and an outline of each page the browser
-visits are sent to the model provider. So the command refuses to run against any host that is not in
-`harness.aiTest.allowedHosts` (default: localhost only), and it must only ever be pointed at an
-environment that holds synthetic data.
+CLAUDE CODE, NOT AN API KEY. The `claude` command runs with the developer's own Claude Code sign-in.
+ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN are removed from its environment, and the run is refused
+unless `claude auth status` reports a claude.ai sign-in, so nothing is billed to an API account.
 
-    ai_test.py <TICKET-ID> [--ticket-file <path>] [--base <ref>] [--plan-only] [--headed]
+WHAT CLAUDE CODE MAY DO. Read the project (minus the files in harness.aiTest.denyRead), drive the
+browser through Playwright's own tool server, write only inside this ticket's test folder, and run
+exactly one command: the Playwright run of that folder. It cannot change the application.
 
-EXIT CODES: 0 every scenario passed (or --plan-only) · 1 at least one scenario FAILED ·
-2 nothing could be judged, or some scenario could not be (BLOCKED). 2 is not a pass.
+WHAT LEAVES THE MACHINE. The ticket text and whatever Claude Code reads (code, page contents) go to
+Anthropic under the developer's Claude Code plan. The command refuses any application host that is not
+in harness.aiTest.allowedHosts (default: localhost only); use only environments with synthetic data.
+
+    ai_test.py <TICKET-ID> [--ticket-file <path>] [--regenerate] [--hook] [--base <ref>]
+
+EXIT CODES: 0 PASS (or SKIPPED: no code) · 1 FAIL · 2 BLOCKED, or new tests waiting for review.
 """
 
 from __future__ import annotations
@@ -37,10 +43,10 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -57,10 +63,52 @@ import config  # noqa: E402
 import evidence  # noqa: E402
 from run_test_depth import BASH  # noqa: E402
 
-PASS, FAIL, BLOCKED = "PASS", "FAIL", "BLOCKED"
-DIFF_LIMIT = 60_000  # characters of diff sent to the model; a longer one is cut and SAID to be cut
+PASS, FAIL, BLOCKED, SKIPPED, NEW = "PASS", "FAIL", "BLOCKED", "SKIPPED", "NEW-TESTS"
 TICKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-CHECK_TOOLS = ("expect_visible", "expect_hidden", "expect_text", "expect_value", "expect_url")
+AC_LINE = re.compile(r"^\s*[-*]\s*\**(AC\d+)\**\s*[:.)\-–]\s*(.+?)\s*$", re.M)
+TAG = re.compile(r"^\s*\[(AC\d+)\]")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
+             "CLAUDE_CODE_USE_VERTEX", "GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX")
+
+RULES = """RULES
+1. Expected outcomes come ONLY from the acceptance criteria, never from what the page currently shows.
+   The application may contain a bug.
+2. If the page behaves differently from a criterion, keep the assertion the criterion requires, so the
+   test fails, and say so in your answer. Never weaken an assertion. Never use test.skip, test.fixme or
+   soft assertions.
+3. At most {per_ac} tests per acceptance criterion, and only for behaviour the criterion states. Put any
+   other observation in your answer, not in a test.
+4. Every scenario and test title starts with its criterion's tag: [AC1], [AC2], ... numbered in the order
+   the criteria appear in the ticket.
+5. Use only invented test data. Never type a real person's name, contact details or health information.
+   Do not create, change or delete records unless a criterion requires it.
+6. Stay inside the application at {base_url}."""
+
+PLAN_PROMPT = """Use the playwright-test-planner subagent to create a test plan for ticket {ticket} and save it
+as {plan}. Seed: {seed}.
+
+The plan must start with a section "## Acceptance criteria" listing every criterion from the ticket,
+one per line, exactly as "- AC1: <criterion text>".
+
+Ticket {ticket}:
+---
+{text}
+---
+{files}{hints}
+{rules}"""
+
+GEN_PROMPT = """Use the playwright-test-generator subagent to write one Playwright test for every scenario in
+{plan}. Put every test file in {folder}. Import test and expect the same way the seed file {seed} does,
+with the import path adjusted for the test's folder. Write nothing outside {folder}.
+
+{rules}"""
+
+RUN_PROMPT = """Run this ticket's Playwright tests exactly once, with exactly this command and nothing else:
+
+{cmd}
+
+Do not change any file. Then list each test title and whether it passed or failed."""
 
 
 def say(msg: str) -> None:
@@ -108,27 +156,20 @@ def ticket_text(root: Path, cfg: dict[str, str], ticket: str, ticket_file: str |
     return (out.strip(), "") if out.strip() else (None, "harness.aiTest.ticketCommand printed nothing")
 
 
-def code_change(root: Path, base: str | None) -> tuple[list[str], str, bool, str]:
-    """(changed code files, diff text, truncated?, what it was compared with).
-
-    No base: the uncommitted changes (working tree against HEAD). With --base: only what is COMMITTED
-    on this branch since the merge-base. Uncommitted edits are left out then, so unrelated local work
-    is never sent to the model as part of the ticket's change."""
-    refs, label = ["HEAD"], "HEAD (uncommitted changes)"
-    if base:
+def changed_code(root: Path, base: str | None, staged: bool) -> list[str]:
+    """Product source and test files in this change: staged (the commit hook), committed since the
+    merge-base with `base`, or the uncommitted changes against HEAD."""
+    if staged:
+        names = changed.git(root, "diff", "--cached", "--name-only", "--diff-filter=ACMR")
+    elif base:
         mb = changed.git(root, "merge-base", base, "HEAD")
         if mb.returncode != 0:
-            return [], "", False, f"{base} (not found: the plan uses the ticket alone)"
-        refs, label = [mb.stdout.strip(), "HEAD"], f"{base} (commits since merge-base {mb.stdout.strip()[:12]})"
-    names = changed.git(root, "diff", "--name-only", "--diff-filter=ACMR", *refs)
-    if names.returncode != 0:
-        return [], "", False, f"{label} (git diff failed: the plan uses the ticket alone)"
+            return []
+        names = changed.git(root, "diff", "--name-only", "--diff-filter=ACMR", mb.stdout.strip(), "HEAD")
+    else:
+        names = changed.git(root, "diff", "--name-only", "--diff-filter=ACMR", "HEAD")
     source, tests = changed.classify([n for n in names.stdout.splitlines() if n.strip()])
-    files = source + tests
-    if not files:
-        return [], "", False, label
-    diff = changed.git(root, "diff", *refs, "--", *files).stdout
-    return files, diff[:DIFF_LIMIT], len(diff) > DIFF_LIMIT, label
+    return source + tests
 
 
 def reachable(url: str) -> bool:
@@ -160,7 +201,7 @@ def kill_tree(proc: subprocess.Popen) -> None:
 
 
 def start_app(cmd: str, root: Path, url: str, wait_s: float, log: Path, env: dict[str, str]):
-    """Start the project's own dev server and wait for it. (process or None, error)."""
+    """Start the project's own application server and wait for it. (process or None, error)."""
     if not BASH:
         return None, "no usable bash found to run harness.aiTest.startCommand"
     out = log.open("w", encoding="utf-8")
@@ -180,245 +221,174 @@ def start_app(cmd: str, root: Path, url: str, wait_s: float, log: Path, env: dic
     return None, f"{url} did not answer within {wait_s:g} s of harness.aiTest.startCommand — see {log.name}"
 
 
-# ── the saved test ───────────────────────────────────────────────────────────────────────────────────
-def js(value) -> str:
-    """A string as a TypeScript literal."""
-    return json.dumps(str(value), ensure_ascii=False)
+# ── Claude Code ──────────────────────────────────────────────────────────────────────────────────────
+def claude_argv(cfg: dict[str, str]) -> list[str] | None:
+    override = os.environ.get("HARNESS_CLAUDE") or cfg.get("harness.aiTest.claudeCommand", "")
+    if override:
+        return shlex.split(override)
+    found = shutil.which("claude")
+    return [found] if found else None
 
 
-def locator(t: dict) -> str:
-    by, value, exact = t.get("by"), t.get("value", ""), t.get("exact")
-    opt = "" if exact is None else f", {{ exact: {str(bool(exact)).lower()} }}"
-    if by == "role":
-        parts = []
-        if t.get("name") is not None:
-            parts.append(f"name: {js(t['name'])}")
-            if exact is not None:
-                parts.append(f"exact: {str(bool(exact)).lower()}")
-        expr = f"page.getByRole({js(value)}" + (f", {{ {', '.join(parts)} }}" if parts else "") + ")"
-    elif by == "label":
-        expr = f"page.getByLabel({js(value)}{opt})"
-    elif by == "placeholder":
-        expr = f"page.getByPlaceholder({js(value)}{opt})"
-    elif by == "text":
-        expr = f"page.getByText({js(value)}{opt})"
-    elif by == "testid":
-        expr = f"page.getByTestId({js(value)})"
-    else:
-        expr = f"page.locator({js(value)})"
-    nth = t.get("nth")
-    return f"{expr}.nth({nth})" if isinstance(nth, int) and not isinstance(nth, bool) else expr
+def claude_env(base_env: dict[str, str], extra: dict[str, str]) -> dict[str, str]:
+    env = {k: v for k, v in base_env.items() if k not in STRIP_ENV}
+    env.update(extra)
+    return env
 
 
-def goto(url: str, base_url: str, relative: bool) -> str:
-    """Same-site addresses are written as paths, so the saved test follows the project's own baseURL
-    to whichever environment it is run against."""
-    u, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(base_url)
-    if relative and (u.scheme, u.netloc) == (b.scheme, b.netloc):
-        url = urllib.parse.urlunsplit(("", "", u.path or "/", u.query, u.fragment))
-    return f"await page.goto({js(url)});"
+def signed_in_with_plan(argv: list[str], env: dict[str, str]) -> tuple[bool, str]:
+    """True only for a claude.ai sign-in (a Claude plan seat). Nothing else from the status is logged."""
+    try:
+        p = subprocess.run([*argv, "auth", "status"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=env, timeout=60, stdin=subprocess.DEVNULL)
+        method = json.loads(p.stdout or "{}").get("authMethod", "")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return False, f"could not read `claude auth status`: {exc}"
+    if method != "claude.ai":
+        return False, (f"Claude Code is not signed in with a Claude plan (auth method: {method or 'none'}). "
+                       "Run `claude` and /login, so the test uses your seat and nothing is billed to an API account.")
+    return True, ""
 
 
-def statement(a: dict, base_url: str, relative: bool) -> str:
-    tool, i = a["tool"], a.get("input", {})
-    loc = locator(i["target"]) if isinstance(i.get("target"), dict) else ""
-    if tool == "navigate":
-        return goto(i["url"], base_url, relative)
-    if tool == "click":
-        return f"await {loc}.click();"
-    if tool == "fill":
-        return f"await {loc}.fill({js(i['value'])});"
-    if tool == "press":
-        return f"await {loc}.press({js(i['key'])});" if loc else f"await page.keyboard.press({js(i['key'])});"
-    if tool == "select_option":
-        return f"await {loc}.selectOption({js(i['value'])});"
-    if tool == "set_checked":
-        return f"await {loc}.setChecked({str(bool(i['checked'])).lower()});"
-    if tool == "hover":
-        return f"await {loc}.hover();"
-    if tool == "expect_visible":
-        return f"await expect({loc}).toBeVisible();"
-    if tool == "expect_hidden":
-        return f"await expect({loc}).toBeHidden();"
-    if tool == "expect_text":
-        return f"await expect({loc}).toContainText({js(i['text'])});"
-    if tool == "expect_value":
-        return f"await expect({loc}).toHaveValue({js(i['value'])});"
-    if tool == "expect_url":
-        pattern = re.sub(r"[.*+?^${}()|\[\]\\/]", lambda m: "\\" + m.group(0), str(i["contains"]))
-        return f"await expect(page).toHaveURL(new RegExp({js(pattern)}));"
-    raise ValueError(f"no code for action {tool}")
-
-
-DEFAULT_IMPORT = "import { test, expect } from '@playwright/test';"
-
-
-def spec_source(ticket: str, scn: dict, base_url: str, start_path: str, relative: bool, model: str,
-                test_import: str = DEFAULT_IMPORT) -> str:
-    """The scenario as a Playwright test: the steps that worked, in order. Steps that did not work
-    were the AI finding its way and are left out; the replay proves the rest still stands alone."""
-    start = urllib.parse.urljoin(base_url, start_path or "/")
-    body = [goto(start, base_url, relative)]
-    body += [statement(a, base_url, relative) for a in scn["actions"] if a.get("ok")]
-    one_line = lambda s: " ".join(str(s).split())  # noqa: E731
-    lines = [
-        f"// Generated by `harness ai-test {ticket}` ({model}). REVIEW BEFORE COMMITTING: an AI chose these",
-        "// steps and checks. Confirm they test what the ticket asks, and tighten any check that would",
-        "// still pass if the feature were broken.",
-        f"// Expected: {one_line(scn.get('expected', ''))}",
-        test_import or DEFAULT_IMPORT,
-        "",
-        f"test({js(ticket + ' ' + scn['id'] + ': ' + one_line(scn['title']))}, async ({{ page }}) => {{",
-        *[f"  {s}" for s in body],
-        "});",
-        "",
-    ]
-    return "\n".join(lines)
+def run_claude(argv: list[str], prompt: str, cwd: Path, env: dict[str, str], tools: str, deny: list[str],
+               model: str, timeout: float, log: Path) -> tuple[bool, str]:
+    """One non-interactive Claude Code run. (completed?, its answer or the reason it did not)."""
+    settings = {"permissions": {"deny": [f"Read({p})" for p in deny] + [f"Edit({p})" for p in deny]}}
+    cmd = [*argv, "-p", prompt, "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", ".mcp.json",
+           "--allowedTools", tools, "--permission-mode", "dontAsk", "--settings", json.dumps(settings),
+           "--output-format", "json", "--no-session-persistence"] + (["--model", model] if model else [])
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        log.write_text(f"timed out after {timeout:g} s\n", encoding="utf-8")
+        return False, f"Claude Code ran past {timeout / 60:g} min and was stopped"
+    except OSError as exc:
+        return False, f"could not start Claude Code: {exc}"
+    log.write_text(f"$ claude -p <prompt> --allowedTools {tools}\n\nPROMPT:\n{prompt}\n\nSTDOUT:\n{p.stdout}\n\n"
+                   f"STDERR:\n{p.stderr}\n[exit {p.returncode}]\n", encoding="utf-8")
+    try:
+        out = json.loads(p.stdout)
+    except ValueError:
+        return False, f"Claude Code did not return a result (exit {p.returncode}) — see {log.name}"
+    if out.get("is_error") or p.returncode != 0:
+        return False, f"Claude Code stopped with an error: {str(out.get('result', ''))[:300]} — see {log.name}"
+    return True, str(out.get("result", ""))
 
 
 # ── the verdict ──────────────────────────────────────────────────────────────────────────────────────
-def describe(a: dict) -> str:
-    i = a.get("input", {})
-    t = i.get("target") or {}
-    what = " ".join(str(x) for x in (t.get("by"), t.get("value"), t.get("name")) if x)
-    extra = i.get("text") or i.get("value") or i.get("contains") or ""
-    return f"{a['tool']} {what} {js(extra) if extra else ''}".strip()
+def criteria(plan: Path) -> list[tuple[str, str]]:
+    if not plan.is_file():
+        return []
+    seen: dict[str, str] = {}
+    for ac, text in AC_LINE.findall(plan.read_text(encoding="utf-8", errors="replace")):
+        seen.setdefault(ac.upper(), text)
+    return list(seen.items())
 
 
-def judge(scn: dict) -> tuple[str, str]:
-    """(verdict before replay, detail). PASS here still has to survive the replay."""
-    if scn.get("blocked"):
-        return BLOCKED, scn["blocked"]
-    fin = scn.get("finish")
-    if not fin:
-        return BLOCKED, "the AI gave no verdict"
-    checks = [a for a in scn.get("actions", []) if a.get("tool") in CHECK_TOOLS]
-    held = [a for a in checks if a.get("ok")]
-    broke = [a for a in checks if not a.get("ok")]
-    reason = " ".join(str(fin.get("reason", "")).split())
-    if fin.get("verdict") == "blocked":
-        return BLOCKED, reason or "the AI could not judge this scenario"
-    if fin.get("verdict") == "fail":
-        if broke:
-            last = broke[-1]
-            return FAIL, f"{reason} — failing check: {describe(last)} ({last.get('error')})"
-        return FAIL, f"{reason} — NO failing check was recorded, so this is the AI's reading of the screen only"
-    if fin.get("verdict") != "pass":
-        return BLOCKED, f"unknown verdict {fin.get('verdict')!r}"
-    if not held:
-        return BLOCKED, "the AI reported a pass but no check was run, so nothing was measured"
-    if not checks[-1].get("ok"):
-        return BLOCKED, f"the AI reported a pass but its last check did not hold: {describe(checks[-1])}"
-    return PASS, reason
+def read_results(path: Path) -> list[dict]:
+    """Every test in a Playwright JSON report: title, file, status, first screenshot."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    out: list[dict] = []
+
+    def walk(suite: dict) -> None:
+        for spec in suite.get("specs", []):
+            for t in spec.get("tests", []):
+                results = t.get("results") or []
+                last = results[-1] if results else {}
+                status = last.get("status", "skipped") if t.get("status") != "skipped" else "skipped"
+                shot = next((a.get("path") for r in results for a in (r.get("attachments") or [])
+                             if a.get("contentType") == "image/png" and a.get("path")), "")
+                out.append({"title": spec.get("title", ""), "file": spec.get("file", ""), "status": status,
+                            "error": ANSI.sub("", (last.get("error") or {}).get("message") or "").strip().split("\n")[0][:300],
+                            "screenshot": shot})
+        for child in suite.get("suites", []):
+            walk(child)
+
+    for s in data.get("suites", []):
+        walk(s)
+    return out
 
 
-def worst(verdicts: list[str]) -> str:
-    if not verdicts:
-        return BLOCKED
-    return FAIL if FAIL in verdicts else BLOCKED if BLOCKED in verdicts else PASS
+def judge(acs: list[tuple[str, str]], tests: list[dict], spec_files: list[str]) -> tuple[str, list[dict], list[str]]:
+    """(overall, per-criterion rows, problems)."""
+    problems: list[str] = []
+    if not acs:
+        problems.append("no acceptance criteria were found in the plan (lines like '- AC1: ...')")
+    if not tests:
+        problems.append("Playwright reported no tests")
+    ran = {Path(t["file"]).name for t in tests}
+    missing = [f for f in spec_files if Path(f).name not in ran]
+    if missing:
+        problems.append("these test files did not run: " + ", ".join(missing))
+    known = {a for a, _ in acs}
+    rows = []
+    for t in tests:
+        m = TAG.match(t["title"])
+        if not m or m.group(1).upper() not in known:
+            problems.append(f"the test \"{t['title'][:80]}\" has no tag of a known criterion")
+    for ac, text in acs:
+        mine = [t for t in tests if (TAG.match(t["title"]) or [None, ""])[1].upper() == ac]
+        statuses = [t["status"] for t in mine]
+        if not mine:
+            verdict, why = BLOCKED, "no test covers it"
+        elif any(s in ("failed", "timedOut", "interrupted") for s in statuses):
+            verdict, why = FAIL, next(t["error"] for t in mine if t["status"] in ("failed", "timedOut", "interrupted"))
+        elif any(s != "passed" for s in statuses):
+            verdict, why = BLOCKED, "a test was skipped"
+        else:
+            verdict, why = PASS, ""
+        rows.append({"ac": ac, "text": text, "verdict": verdict, "detail": why, "tests": mine})
+    verdicts = [r["verdict"] for r in rows]
+    overall = FAIL if FAIL in verdicts else BLOCKED if (problems or BLOCKED in verdicts or not rows) else PASS
+    return overall, rows, problems
 
 
 # ── report ───────────────────────────────────────────────────────────────────────────────────────────
 def render(rec: dict) -> str:
     cell = lambda s: " ".join(str(s).split()).replace("|", "\\|")  # noqa: E731
-    out = [f"# AI test — {rec['ticket']}", "",
-           f"Overall: **{rec['overall']}**", "",
-           f"- Application: `{rec['baseUrl']}`",
-           f"- Model: `{rec['model']}`",
-           f"- Code change compared with: {rec['comparedWith']}",
+    out = [f"# AI test — {rec['ticket']}", "", f"Overall: **{rec['overall']}**", "",
+           f"- Application: `{rec.get('baseUrl', '')}`",
+           f"- Tests: `{rec.get('testFolder', '')}` ({'written in this run, waiting for review' if rec.get('newTests') else 'reviewed and committed'})",
            f"- Generated: {rec['generatedAt']}", ""]
     if rec.get("reason"):
         out += [f"Reason: {rec['reason']}", ""]
-    if rec["scenarios"]:
-        out += ["| Scenario | Verdict | Checks held / broke | Detail | Saved test | Screenshot |",
-                "|---|---|---|---|---|---|"]
-        for s in rec["scenarios"]:
-            out.append(f"| {cell(s['id'] + ': ' + s['title'])} | {s['verdict']} | {s['checksHeld']} / {s['checksBroke']} "
-                       f"| {cell(s['detail'])} | {('`' + s['spec'] + '`') if s.get('spec') else '—'} "
-                       f"| {s.get('screenshot') or '—'} |")
+    if rec.get("acs"):
+        out += ["| Criterion | Verdict | Tests | Detail |", "|---|---|---|---|"]
+        for r in rec["acs"]:
+            tests = "<br>".join(f"{'✅' if t['status'] == 'passed' else '❌' if t['status'] != 'skipped' else '⏭'} "
+                                f"{cell(t['title'])}" for t in r["tests"]) or "—"
+            out.append(f"| **{r['ac']}**: {cell(r['text'])} | {r['verdict']} | {tests} | {cell(r['detail']) or '—'} |")
         out.append("")
-    elif rec.get("plan"):
-        out += ["Planned scenarios (not run):", ""]
-        out += [f"- **{cell(p['id'] + ': ' + p['title'])}** — {cell(p.get('expected', ''))}" for p in rec["plan"]]
-        out.append("")
-    if rec.get("planDropped"):
-        out += [f"The plan had {rec['planDropped']} more scenario(s) than harness.aiTest.maxScenarios allows; "
-                "they were not run.", ""]
-    if rec.get("notCovered"):
-        out += ["Not covered by this run (needs testing another way):", ""]
-        out += [f"- {cell(n)}" for n in rec["notCovered"]] + [""]
-    u = rec.get("usage") or {}
-    if u.get("requests"):
-        out += [f"Model usage: {u['requests']} request(s), {u.get('input', 0) + u.get('cacheRead', 0) + u.get('cacheWrite', 0)} "
-                f"input tokens ({u.get('cacheRead', 0)} read from cache), {u.get('output', 0)} output tokens.", ""]
+    if rec.get("problems"):
+        out += ["Problems:", ""] + [f"- {p}" for p in rec["problems"]] + [""]
+    if rec.get("screenshots"):
+        out += [f"Screenshots: `{rec['screenshots']}`", ""]
+    if rec.get("claudeNotes"):
+        out += ["Claude Code's notes (not part of the verdict):", "", rec["claudeNotes"].strip()[:3000], ""]
     out += ["How to read this:", "",
-            "- PASS: the AI reported a pass, a check run by Playwright held, and the saved test passed when "
-            "run again with no AI. Review the saved test before committing it.",
-            "- FAIL: the AI reached the feature and it behaved differently from the ticket. A person confirms "
-            "it is a real defect.",
-            "- BLOCKED: nothing was proven for that scenario. It is not a pass.",
-            "- This result is advisory. `harness check` is the commit gate and uses no AI.", ""]
+            "- The verdict comes from Playwright's own result file, per acceptance criterion: PASS when every",
+            "  test of it passed, FAIL when one failed, BLOCKED when it has no test or a test was skipped.",
+            "- NEW-TESTS: Claude Code wrote the tests in this run. Read them, `git add` the folder, run again.", ""]
     return "\n".join(out)
 
 
 # ── main ─────────────────────────────────────────────────────────────────────────────────────────────
-def run_agent(job_path: Path, run_dir: Path, env: dict[str, str], timeout_s: float) -> tuple[int | None, str]:
-    """Run the agent, echoing its progress and keeping it in agent.log. (exit code or None, note)."""
-    override = os.environ.get("HARNESS_AI_AGENT", "")  # the self-test's stand-in for the real agent
-    if override:
-        if not BASH:
-            return None, "no usable bash found"
-        argv = [BASH, "-c", f'{override} "{job_path.as_posix()}"']
-    else:
-        node = shutil.which("node")
-        if not node:
-            return None, "node is not installed, so the browser agent cannot run"
-        argv = [node, str(HERE / "ai_agent.mjs"), str(job_path)]
-    try:
-        proc = subprocess.Popen(argv, cwd=run_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return None, f"could not launch the agent: {exc}"
-    timed_out = threading.Event()
-
-    def expire() -> None:
-        timed_out.set()
-        kill_tree(proc)
-
-    timer = threading.Timer(timeout_s, expire)
-    timer.start()
-    try:
-        with (run_dir / "agent.log").open("w", encoding="utf-8") as log:
-            for line in proc.stdout:  # type: ignore[union-attr]
-                log.write(line)
-                say(f"  {line.rstrip()}")
-        proc.wait()
-    finally:
-        timer.cancel()
-    if timed_out.is_set():
-        return None, f"the agent ran past harness.aiTest.timeoutMinutes ({timeout_s / 60:g} min) and was stopped"
-    return proc.returncode, ""
-
-
 def main(argv: list[str]) -> int:
     for s in (sys.stdout, sys.stderr):
         try:
             s.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
             pass
-    ap = argparse.ArgumentParser(prog="harness ai-test", description="Claude tests one ticket through a real browser.")
-    ap.add_argument("ticket")
-    ap.add_argument("--ticket-file", help="a file holding the ticket text and acceptance criteria")
-    ap.add_argument("--base", help="send only what this branch has COMMITTED since its merge-base with this ref "
-                         "(default: the uncommitted changes against HEAD)")
-    ap.add_argument("--plan-only", action="store_true", help="write the plan and stop; no browser, nothing tested")
-    ap.add_argument("--skip-without-code", action="store_true",
-                    help="CI: when the change has no product source or test files, record SKIPPED and exit 0 "
-                         "without calling the model")
-    ap.add_argument("--headed", action="store_true", help="show the browser window")
+    ap = argparse.ArgumentParser(prog="harness ai-test",
+                                 description="Claude Code and Playwright's test agents test one ticket.")
+    ap.add_argument("ticket", nargs="?", default="")
+    ap.add_argument("--ticket-file", help="a file with the ticket text and acceptance criteria")
+    ap.add_argument("--regenerate", action="store_true", help="write the ticket's tests again from scratch")
+    ap.add_argument("--hook", action="store_true", help="called by the commit hook: ticket from the branch name")
+    ap.add_argument("--base", help="CI/manual: judge what this branch committed since its merge-base with <ref>")
+    ap.add_argument("--skip-without-code", action="store_true", help="SKIPPED (exit 0) when the change has no code")
     args = ap.parse_args(argv)
-    if not TICKET_RE.match(args.ticket):
-        return stop(f"'{args.ticket}' is not a usable ticket id (letters, digits, '-', '_' and '.' only).")
 
     root = repo_root()
     cfg_path = root / config.CONFIG_NAME
@@ -427,77 +397,64 @@ def main(argv: list[str]) -> int:
     cfg = config.load(cfg_path)
     get = lambda key: cfg.get(f"harness.aiTest.{key}", "")  # noqa: E731
 
+    ticket = args.ticket
+    if args.hook and not ticket:
+        pattern = get("ticketPattern")
+        branch = changed.git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        m = re.search(pattern, branch) if pattern else None
+        if not m:
+            return stop(f"no ticket id in the branch name '{branch}' (harness.aiTest.ticketPattern: {pattern or 'not set'}). "
+                        "Name the branch after the ticket, or commit with HARNESS_AI_SKIP=1 to record a skip.")
+        ticket = m.group(0)
+    if not ticket or not TICKET_RE.match(ticket):
+        return stop(f"'{ticket}' is not a usable ticket id.")
+
     base_url = get("baseUrl")
     if not base_url:
         return stop("harness.aiTest.baseUrl is not set: the address of the application to test.")
-    host = urllib.parse.urlsplit(base_url).hostname or ""
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
     allowed = [h.strip().lower() for h in get("allowedHosts").split(",") if h.strip()]
-    if host.lower() not in allowed:
+    if host not in allowed:
         return stop(f"{host or base_url} is not in harness.aiTest.allowedHosts ({', '.join(allowed)}). Page contents "
-                    "are sent to the model provider, so this only runs against hosts you have listed — and only "
-                    "ever an environment that holds synthetic data.")
-
-    try:
-        max_scenarios, max_steps = int(get("maxScenarios")), int(get("maxSteps"))
-        timeout_s, start_wait = float(get("timeoutMinutes")) * 60, float(get("startTimeoutSeconds"))
-        action_ms = int(get("actionTimeoutMs"))
-    except ValueError as exc:
-        return stop(f"a harness.aiTest number is not a number: {exc}")
-
+                    "go to the model provider, so only hosts you have listed are tested — and only ever an "
+                    "environment that holds synthetic data.")
     pw_dir = (root / get("playwrightDir")).resolve()
     if not pw_dir.is_dir():
         return stop(f"harness.aiTest.playwrightDir ({get('playwrightDir')}) is not a folder in this project.")
-    storage = get("storageState")
-    if storage and not (root / storage).is_file() and not get("prepareCommand"):
-        return stop(f"harness.aiTest.storageState ({storage}) does not exist. Create the signed-in session first.")
-    seed_file = get("sessionStorageFile")
-    test_import = get("testImport") or DEFAULT_IMPORT
-    if "\n" in test_import or not test_import.startswith("import "):
-        return stop("harness.aiTest.testImport must be one import line, for example "
-                    "import { test, expect } from '../../src/fixtures/test';")
-    spec_dir = (root / get("specDir")).resolve() if get("specDir") else pw_dir / "tests" / "ai"
-    relative = get("relativeUrls").lower() != "false"
+    for need in (".mcp.json", ".claude/agents/playwright-test-planner.md", ".claude/agents/playwright-test-generator.md"):
+        if not (pw_dir / need).is_file():
+            return stop(f"Playwright's test agents are not set up in {get('playwrightDir')} ({need} is missing). "
+                        "Run there: npx playwright init-agents --loop=claude")
+    seed = get("seed")
+    if not (pw_dir / seed).is_file():
+        return stop(f"the seed test {seed} does not exist in {get('playwrightDir')} (harness.aiTest.seed).")
+    try:
+        timeout_s, start_wait, per_ac = float(get("timeoutMinutes")) * 60, float(get("startTimeoutSeconds")), int(get("testsPerAc"))
+    except ValueError as exc:
+        return stop(f"a harness.aiTest number is not a number: {exc}")
+
+    folder = (root / get("specDir")).resolve() / ticket.lower() if get("specDir") else pw_dir / "tests" / "ai" / ticket.lower()
+    rel_root = lambda p: Path(p).resolve().relative_to(root.resolve()).as_posix()  # noqa: E731
+    rel_pw = folder.relative_to(pw_dir).as_posix()
+    plan = folder / "plan.md"
 
     env = changed.clean_env({"HARNESS_PROJECT_ROOT": root.as_posix(), "QA_PROJECT_ROOT": root.as_posix()})
+    files = changed_code(root, args.base, staged=args.hook)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = evidence.folder(root) / "ai-test" / args.ticket / stamp
-    rel = lambda p: Path(p).resolve().relative_to(root.resolve()).as_posix()  # noqa: E731
-
-    # Checked before the ticket is fetched: a change with no code needs neither the tracker nor the model.
-    files, diff, truncated, compared = code_change(root, args.base)
-    if args.skip_without_code and not files:
-        run_dir.mkdir(parents=True, exist_ok=True)
-        rec = {"schemaVersion": "1.0", "kind": "ai-test", "ticket": args.ticket, "comparedWith": compared,
-               "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"), "overall": "SKIPPED",
-               "reason": "the change has no product source or test files, so there was nothing for the AI to test"}
-        (run_dir / "result.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
-        text_out = (f"# AI test — {args.ticket}\n\nOverall: **SKIPPED**\n\n- Code change compared with: {compared}\n\n"
-                    f"Reason: {rec['reason']}. SKIPPED is not a pass: nothing was measured.\n")
-        (run_dir / "report.md").write_text(text_out, encoding="utf-8")
-        (run_dir.parent.parent / "latest.md").write_text(text_out, encoding="utf-8")
-        say(text_out)
-        say(f"harness ai-test: SKIPPED — evidence: {rel(run_dir)}/report.md")
-        return 0
-
-    text, err = ticket_text(root, cfg, args.ticket, args.ticket_file, env)
-    if text is None:
-        return stop(err)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "ticket.txt").write_text(text + "\n", encoding="utf-8")
-
-    rec = {"schemaVersion": "1.0", "kind": "ai-test", "ticket": args.ticket, "baseUrl": base_url,
-           "model": get("model"), "comparedWith": compared, "changedFiles": files,
+    run_dir = evidence.folder(root) / "ai-test" / ticket / stamp
+    rec = {"schemaVersion": "2.0", "kind": "ai-test", "ticket": ticket, "baseUrl": base_url,
+           "testFolder": rel_root(folder), "changedFiles": files, "newTests": False,
            "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-           "overall": BLOCKED, "reason": "", "plan": [], "planDropped": 0, "notCovered": [], "scenarios": [],
-           "usage": {}}
+           "overall": BLOCKED, "reason": "", "acs": [], "problems": [], "claudeNotes": "", "seconds": {}}
 
     def finish(code: int) -> int:
+        run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "result.json").write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        report = render(rec)
-        (run_dir / "report.md").write_text(report, encoding="utf-8")
-        (run_dir.parent.parent / "latest.md").write_text(report, encoding="utf-8")
-        say("\n" + report)
-        say(f"harness ai-test: {rec['overall']} — evidence: {rel(run_dir)}/report.md")
+        text = render(rec)
+        (run_dir / "report.md").write_text(text, encoding="utf-8")
+        (run_dir.parent.parent / "latest.md").write_text(text, encoding="utf-8")
+        say("\n" + text)
+        say(f"harness ai-test: {rec['overall']} — evidence: {rel_root(run_dir)}/report.md")
         return code
 
     def block(reason: str) -> int:
@@ -505,117 +462,142 @@ def main(argv: list[str]) -> int:
         print(f"harness ai-test: BLOCKED — {reason}", file=sys.stderr)
         return finish(2)
 
-    # The API key, when the project fetches it from a secret store. It goes to the agent's environment
-    # only: never into job.json, a log, or the evidence folder.
-    agent_env = dict(env)
-    key_cmd = get("apiKeyCommand")
-    if key_cmd and not os.environ.get("HARNESS_AI_MODEL_SCRIPT"):
-        rc, out = bash(key_cmd, root, env, 60)
-        if rc != 0 or not out.strip():
-            return block(f"harness.aiTest.apiKeyCommand did not return a key (exit {rc}). Its output is not shown.")
-        agent_env["ANTHROPIC_API_KEY"] = out.strip().splitlines()[-1].strip()
+    if args.skip_without_code and not files:
+        rec["overall"], rec["reason"] = SKIPPED, "the change has no product source or test files, so there was nothing to test"
+        return finish(0)
 
+    if args.hook:
+        unstaged = changed.git(root, "diff", "--name-only").stdout.splitlines()
+        src, tst = changed.classify(unstaged)
+        if src + tst:
+            return block("these code files have changes that are not staged, and the app is built from the working "
+                         "folder, so it would test code that is not in this commit: " + ", ".join((src + tst)[:6])
+                         + ". Stage them or stash them.")
+
+    claude = claude_argv(cfg)
+    if not claude:
+        return block("the `claude` command (Claude Code) was not found. Install Claude Code and sign in with /login.")
+    extra_env = dict(kv.split("=", 1) for kv in get("env").split(",") if "=" in kv)
+    cenv = claude_env(env, extra_env)
+    ok, why = signed_in_with_plan(claude, cenv)
+    if not ok:
+        return block(why)
+
+    spec_files = sorted(p for p in folder.glob("**/*.spec.ts")) if folder.is_dir() else []
+    regenerate = args.regenerate or not spec_files
+    if not regenerate:
+        tracked = set(changed.git(root, "ls-files", "--", rel_root(folder)).stdout.splitlines())
+        on_disk = {rel_root(p) for p in [*spec_files, plan] if p.is_file()}
+        unreviewed = sorted(on_disk - tracked)
+        modified = changed.git(root, "diff", "--name-only", "--", rel_root(folder)).stdout.split()
+        if unreviewed or modified:
+            return block("the ticket's tests have not been reviewed and added: "
+                         + ", ".join((unreviewed + modified)[:6])
+                         + f". Read them, then `git add {rel_root(folder)}` and run again.")
+
+    ticket_body = ""
+    if regenerate:
+        ticket_body, err = ticket_text(root, cfg, ticket, args.ticket_file, env)
+        if ticket_body is None:
+            return block(err)
+
+    run_dir.mkdir(parents=True, exist_ok=True)
     app = None
-    if not args.plan_only and not reachable(base_url):
+    if not reachable(base_url):
         start = get("startCommand")
         if not start:
-            return block(f"{base_url} is not answering. Start the application, or set harness.aiTest.startCommand "
-                         "so this command can start it.")
+            return block(f"{base_url} is not answering. Start the application, or set harness.aiTest.startCommand.")
         say(f"harness ai-test: starting the application ({start})")
         app, err = start_app(start, root, base_url, start_wait, run_dir / "app.log", env)
         if app is None:
             return block(err)
-
     try:
         prep = get("prepareCommand")
-        if prep and not args.plan_only:
-            # The project's own step before the AI starts, typically refreshing a saved sign-in.
+        if prep:
             say(f"harness ai-test: preparing ({prep})")
-            r, out = bash(prep, pw_dir, env, timeout_s)
+            r, out = bash(prep, pw_dir, cenv, timeout_s)
             (run_dir / "prepare.log").write_text(f"$ {prep}\n\n{out}\n[exit {r}]\n", encoding="utf-8")
             if r != 0:
-                return block(f"harness.aiTest.prepareCommand failed (exit {r}) — see {rel(run_dir)}/prepare.log")
-        for name, path in (("storageState", storage), ("sessionStorageFile", seed_file)):
-            if path and not args.plan_only and not (root / path).is_file():
-                return block(f"harness.aiTest.{name} ({path}) does not exist. Create the signed-in session first.")
-        if seed_file and not args.plan_only:
-            try:
-                seed = json.loads((root / seed_file).read_text(encoding="utf-8"))
-                if not isinstance(seed, dict) or not all(isinstance(v, str) for v in seed.values()):
-                    raise ValueError("it must be a JSON object of string values")
-            except ValueError as exc:
-                return block(f"harness.aiTest.sessionStorageFile ({seed_file}) is not usable: {exc}")
+                return block(f"harness.aiTest.prepareCommand failed (exit {r}) — see {rel_root(run_dir)}/prepare.log")
 
-        job = {"ticket": args.ticket, "ticketText": text, "changedFiles": files, "diffText": diff,
-               "diffTruncated": truncated, "baseUrl": base_url, "startPath": get("startPath") or "/",
-               "hints": get("hints"), "model": get("model"), "effort": get("effort"),
-               "fallbacks": get("fallbacks"), "maxScenarios": max_scenarios, "maxSteps": max_steps,
-               "actionTimeoutMs": action_ms, "headless": not args.headed, "planOnly": args.plan_only,
-               "storageState": (root / storage).as_posix() if storage else "",
-               "sessionStorageFile": (root / seed_file).as_posix() if seed_file else "",
-               "moduleDirs": [pw_dir.as_posix(), root.as_posix()], "outDir": run_dir.as_posix()}
-        job_path = run_dir / "job.json"
-        job_path.write_text(json.dumps(job, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        if truncated:
-            say(f"harness ai-test: the code change is longer than {DIFF_LIMIT} characters; the model was given the "
-                "first part and told it is cut.")
-        say(f"harness ai-test: {args.ticket} against {base_url} with {get('model')}")
-        rc, note = run_agent(job_path, run_dir, agent_env, timeout_s)
-        result_path = run_dir / "agent-result.json"
-        if rc is None:
-            return block(note)
+        deny = [p.strip() for p in get("denyRead").split(",") if p.strip()]
+        model = get("model")
+        rules = RULES.format(per_ac=per_ac, base_url=base_url)
+        notes: list[str] = []
+        if regenerate:
+            if folder.is_dir():
+                for old in folder.glob("**/*.spec.ts"):
+                    old.unlink()
+            folder.mkdir(parents=True, exist_ok=True)
+            hint = ("Files this change touches (use them to also check nearby behaviour the change could break):\n"
+                    + "\n".join(files[:40]) + "\n") if files else ""
+            hints = f"About this application: {get('hints')}\n" if get("hints") else ""
+            t0 = time.time()
+            say("harness ai-test: Claude Code — Playwright planner (scenarios from the acceptance criteria)")
+            ok, answer = run_claude(claude, PLAN_PROMPT.format(ticket=ticket, plan=rel_pw + "/plan.md", seed=seed,
+                                                               text=ticket_body, files=hint, hints=hints, rules=rules),
+                                    pw_dir, cenv, "Agent,Task,Read,Glob,Grep,LS,mcp__playwright-test__*", deny, model,
+                                    timeout_s, run_dir / "claude-plan.log")
+            rec["seconds"]["plan"] = round(time.time() - t0)
+            if not ok:
+                return block(f"planning: {answer}")
+            if not criteria(plan):
+                return block(f"the planner wrote no acceptance criteria to {rel_root(plan)} — see claude-plan.log")
+            notes.append(answer)
+            t0 = time.time()
+            say("harness ai-test: Claude Code — Playwright generator (one test per scenario)")
+            ok, answer = run_claude(claude, GEN_PROMPT.format(plan=rel_pw + "/plan.md", folder=rel_pw, seed=seed,
+                                                              rules=rules),
+                                    pw_dir, cenv, f"Agent,Task,Read,Glob,Grep,LS,Write({rel_pw}/**),Edit({rel_pw}/**),"
+                                    "mcp__playwright-test__*", deny, model, timeout_s, run_dir / "claude-generate.log")
+            rec["seconds"]["generate"] = round(time.time() - t0)
+            if not ok:
+                return block(f"writing the tests: {answer}")
+            notes.append(answer)
+            spec_files = sorted(folder.glob("**/*.spec.ts"))
+            if not spec_files:
+                return block(f"the generator wrote no test files to {rel_root(folder)} — see claude-generate.log")
+            rec["newTests"] = True
+
+        results = run_dir / "playwright-results.json"
+        run_cmd = f"npx playwright test {rel_pw} {get('runArgs')}".strip() + " --reporter=list,json"
+        cenv_run = dict(cenv, PLAYWRIGHT_JSON_OUTPUT_NAME=str(results))
+        if results.exists():
+            results.unlink()
+        t0 = time.time()
+        say(f"harness ai-test: Claude Code — run the tests ({run_cmd})")
+        ok, answer = run_claude(claude, RUN_PROMPT.format(cmd=run_cmd), pw_dir, cenv_run, f"Bash({run_cmd})", deny,
+                                model, timeout_s, run_dir / "claude-run.log")
+        rec["seconds"]["run"] = round(time.time() - t0)
+        notes.append(answer)
+        rec["claudeNotes"] = "\n\n".join(n for n in notes if n)
+        if not results.is_file():
+            return block("Playwright wrote no result file, so the run cannot be judged"
+                         + ("" if ok else f" ({answer})") + " — see claude-run.log")
         try:
-            result = json.loads(result_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return block(f"the agent left no readable result (exit {rc}) — see {rel(run_dir)}/agent.log")
-        plan = result.get("plan") or {}
-        rec.update(plan=plan.get("scenarios", []), planDropped=plan.get("dropped", 0),
-                   notCovered=plan.get("notCovered", []), usage=result.get("usage", {}))
-        if result.get("status") != "ok":
-            return block(result.get("reason") or "the agent could not run")
-        if args.plan_only:
-            rec["overall"], rec["reason"] = "PLAN-ONLY", "Only the plan was written. Nothing was tested."
-            return finish(0)
+            tests = read_results(results)
+        except (OSError, ValueError) as exc:
+            return block(f"Playwright's result file could not be read: {exc}")
 
-        replay_cmd = get("replayCommand") or "npx playwright test {spec}"
-        for scn in result.get("scenarios", []):
-            verdict, detail = judge(scn)
-            checks = [a for a in scn.get("actions", []) if a.get("tool") in CHECK_TOOLS]
-            row = {"id": scn["id"], "title": scn.get("title", ""), "verdict": verdict, "detail": detail,
-                   "checksHeld": sum(1 for a in checks if a.get("ok")),
-                   "checksBroke": sum(1 for a in checks if not a.get("ok")), "spec": "",
-                   "screenshot": f"{rel(run_dir)}/{scn['screenshot']}" if scn.get("screenshot") else ""}
-            if verdict == PASS:
-                # The step that turns "the AI saw it work" into something a script can repeat.
-                safe = re.sub(r"[^a-z0-9]+", "-", f"{args.ticket}-{scn['id']}".lower()).strip("-")
-                spec = spec_dir / f"{safe}.ai.spec.ts"
-                spec.parent.mkdir(parents=True, exist_ok=True)
-                spec.write_text(spec_source(args.ticket, scn, base_url, job["startPath"], relative, get("model"),
-                                            test_import),
-                                encoding="utf-8", newline="\n")
-                try:
-                    target = spec.relative_to(pw_dir).as_posix()
-                except ValueError:
-                    target = spec.as_posix()
-                say(f"harness ai-test: replaying {scn['id']} with no AI")
-                r, out = bash(replay_cmd.replace("{spec}", target), pw_dir, env, timeout_s)
-                (run_dir / f"replay-{safe}.log").write_text(
-                    f"$ {replay_cmd.replace('{spec}', target)}\n\n{out}\n[exit {r}]\n", encoding="utf-8")
-                if r == 0:
-                    row["spec"] = rel(spec) if root.resolve() in spec.resolve().parents else spec.as_posix()
-                else:
-                    rejected = run_dir / "specs-rejected"
-                    rejected.mkdir(exist_ok=True)
-                    shutil.move(str(spec), str(rejected / spec.name))
-                    row["verdict"] = BLOCKED
-                    row["detail"] = (f"the AI saw this pass, but the saved test did not pass when run again with no AI "
-                                     f"(exit {r}), so nothing repeatable was proven — see {rel(run_dir)}/replay-{safe}.log")
-            rec["scenarios"].append(row)
-
-        if not rec["scenarios"]:
-            return block("the plan had no scenarios, so nothing was tested")
-        rec["overall"] = worst([s["verdict"] for s in rec["scenarios"]])
-        return finish({PASS: 0, FAIL: 1}.get(rec["overall"], 2))
+        overall, rows, problems = judge(criteria(plan), tests,
+                                        [p.relative_to(pw_dir).as_posix() for p in spec_files])
+        shots = run_dir / "screenshots"
+        for i, t in enumerate(tests, 1):
+            src = Path(t["screenshot"]) if t["screenshot"] else None
+            if src and src.is_file():
+                shots.mkdir(exist_ok=True)
+                name = f"{i:02d}-" + re.sub(r"[^A-Za-z0-9]+", "-", t["title"])[:60].strip("-") + ".png"
+                shutil.copyfile(src, shots / name)
+                t["screenshot"] = f"screenshots/{name}"
+        rec.update(acs=rows, problems=problems, overall=overall,
+                   screenshots=rel_root(shots) if shots.is_dir() else "",
+                   specFiles=[rel_root(p) for p in spec_files])
+        if rec["newTests"]:
+            rec["reason"] = (f"Claude Code wrote new tests (result above: {overall}). Read them, then "
+                             f"`git add {rel_root(folder)}` and run again — only reviewed tests count.")
+            rec["overall"] = NEW
+            return finish(2)
+        return finish({PASS: 0, FAIL: 1}.get(overall, 2))
     finally:
         if app is not None:
             kill_tree(app)

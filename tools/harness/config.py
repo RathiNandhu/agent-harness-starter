@@ -37,15 +37,12 @@ DEFAULTS = {
     # `harness ai-test` only. None of these is read by `harness check`.
     "harness.aiTest.allowedHosts": "localhost,127.0.0.1",
     "harness.aiTest.playwrightDir": ".",
-    "harness.aiTest.model": "claude-opus-5-5",
-    "harness.aiTest.effort": "medium",
-    "harness.aiTest.fallbacks": "default",
-    "harness.aiTest.maxScenarios": "6",
-    "harness.aiTest.maxSteps": "30",
-    "harness.aiTest.actionTimeoutMs": "8000",
+    "harness.aiTest.seed": "tests/seed.spec.ts",
+    "harness.aiTest.testsPerAc": "3",
+    "harness.aiTest.denyRead": "**/.env,**/.env.*,**/.auth/**,**/.auth-local/**",
+    "harness.aiTest.onCommit": "false",
     "harness.aiTest.timeoutMinutes": "30",
     "harness.aiTest.startTimeoutSeconds": "120",
-    "harness.aiTest.relativeUrls": "true",
 }
 
 # One command per control. Mutation is satisfied by either form: the engine falls back from

@@ -117,10 +117,11 @@ not in git history. CI uploads `qa-evidence/` as an artifact — that is the dur
 
 ## AI-driven ticket test (separate, advisory)
 
-`harness ai-test <TICKET-ID>` has Claude plan the scenarios for one ticket and carry them out in a real
-browser through Playwright. The harness, not Claude, gives the verdict, from the checks Playwright ran;
-each passing scenario is saved as an ordinary Playwright test and kept only if it passes again with no
-AI. It is run by hand, once per ticket. **`harness check` does not call it and calls no AI.**
+`harness ai-test <TICKET-ID>` has Claude Code run Playwright's own test agents: the Planner writes scenarios
+from the ticket's acceptance criteria, the Generator writes the tests, Claude Code runs them, and the harness
+gives the verdict per criterion from Playwright's result file. New tests count only after a person has added
+them to git. It runs on the developer's Claude Code sign-in (no API key), by hand or, with
+`harness.aiTest.onCommit: true`, in the commit hook after every script control passed.
 `harness pr-record` runs `check` then `ai-test` on the committed branch and writes a record for the
 pull request; `harness pr-verify` is the pipeline's check that the record belongs to that code.
 See [docs/ai-test.md](docs/ai-test.md), including what is sent to the model provider.
@@ -141,9 +142,8 @@ tools/harness/
   test_test_depth.py         self-test: every engine verdict, made real
   test_precommit.py          self-test: the hook flow, through real `git commit`
   testkit.py                 fixtures shared by the self-tests
-  ai_test.py                 `harness ai-test`: inputs, verdicts, saved tests, replay, report
-  ai_agent.mjs               the AI loop: Claude plans and drives Playwright; gives no verdict
-  test_ai_test.py            self-test: the AI never gives the verdict (no model, no browser)
+  ai_test.py                 `harness ai-test`: Claude Code + Playwright agents; verdict per criterion
+  test_ai_test.py            self-test: ai-test and the hook, with a stand-in for `claude`
   pr_record.py               `harness pr-record` (developer) and `harness pr-verify` (pipeline)
   test_pr_record.py          self-test: stale, missing, failing or rewritten records are refused
 tools/gates/
