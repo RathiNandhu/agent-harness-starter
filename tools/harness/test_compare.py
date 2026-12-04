@@ -75,4 +75,23 @@ case("stand-in allowed but enforce mode: never a pass", {"AC1": P, "AC2": P}, {"
 case("a 'second model' that is Claude: BLOCKED", {"AC1": P, "AC2": P}, {"AC1": P, "AC2": P}, 2,
      "different model than Claude", provider="anthropic", model="claude-opus-5-5")
 
+def blocked_second(mode_args, expect_rc, label):
+    root = None
+    try:
+        root = setup({"AC1": P, "AC2": P})
+        path = root / "marks" / "second.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"provider": "", "model": "", "overall": "BLOCKED", "acs": [],
+                                    "reason": "no second model is configured"}), encoding="utf-8")
+        rc, out = tk.run_script(root, "compare.py", "--ticket", "T-1", "--second", path.as_posix(), *mode_args)
+        ok = rc == expect_rc and "no second model is configured" in out and "different model" not in out
+        results.add(label, ok, f"exit {rc}" + ("" if ok else f"; {out.strip()[-300:]}"))
+    finally:
+        if root is not None:
+            tk.cleanup(root)
+
+
+blocked_second((), 0, "the second model was not configured, warn mode: SKIPPED, with its real reason")
+blocked_second(("--mode", "enforce"), 2, "the second model was not configured, enforce mode: BLOCKED, with its real reason")
+
 sys.exit(results.finish("compare fault injection", "compare"))

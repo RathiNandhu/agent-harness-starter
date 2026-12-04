@@ -121,6 +121,13 @@ def main(argv: list[str]) -> int:
         second = json.loads(second_path.read_text(encoding="utf-8"))
     except ValueError:
         return done("BLOCKED", [f"- the second model's result is not valid JSON: {args.second}"])
+    if not second.get("acs"):
+        # The second model ran into a wall before judging anything (no model configured, no plan, the app
+        # did not start): say why, and treat it like "did not run".
+        why = second.get("reason") or "it produced no verdicts"
+        return done("SKIPPED" if args.mode == "warn" else "BLOCKED",
+                    [f"- the second model did not judge this change: {why}",
+                     "- SKIPPED is not a pass: only one model has judged this change."], second=second)
     provider = str(second.get("provider", ""))
     if provider == STAND_IN and not args.allow_stand_in:
         return done("BLOCKED", ["- the second result came from the scripted STAND-IN, not a model. Configure a "
