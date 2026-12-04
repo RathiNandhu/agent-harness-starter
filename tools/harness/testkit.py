@@ -85,7 +85,7 @@ GOOD_PROP = f"{FAKE_CMD} junit reports/property/junit.xml 5 0 0"
 GOOD_FAULT = f"{FAKE_CMD} junit reports/fault-injection/junit.xml 3 0 0"
 
 
-# A stand-in for the `claude` command (Claude Code), shared by test_ai_test.py and test_pr_record.py.
+# A stand-in for the `claude` command (Claude Code), shared by test_ai_test.py.
 FAKE_CLAUDE = r'''
 import json, os, re, sys, pathlib
 args = sys.argv[1:]

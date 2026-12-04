@@ -124,3 +124,18 @@ def staged_deletions(root: Path) -> int:
     """How many files the index deletes. Used only to word the reason for a skip."""
     r = git(root, "diff", "--cached", "--name-only", "--diff-filter=D", "-z")
     return len([f for f in r.stdout.split("\0") if f]) if r.returncode == 0 else 0
+
+
+def tree_without(root: Path, rev: str, paths: list[str]) -> str | None:
+    """The tree of `rev` (a commit or tree) with `paths` removed, without touching the real index."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {k: v for k, v in os.environ.items() if k not in ("GIT_INDEX_FILE",)}
+        env["GIT_INDEX_FILE"] = str(Path(tmp) / "index")
+        run = lambda *a: subprocess.run(["git", *a], cwd=root, capture_output=True, text=True, env=env)  # noqa: E731
+        if run("read-tree", rev).returncode != 0:
+            return None
+        if paths and run("rm", "-q", "--cached", "--ignore-unmatch", "--", *paths).returncode != 0:
+            return None
+        out = run("write-tree")
+        return out.stdout.strip() if out.returncode == 0 else None

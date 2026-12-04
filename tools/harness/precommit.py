@@ -188,7 +188,11 @@ def record_for_pr(root: Path, tree: str, controls: list[dict], res: dict) -> str
     only this file on top. It holds verdicts and the list of criteria and test files — no criterion
     text, no notes, no screenshots — because it travels with the code. Returns a note for the log."""
     ticket = res.get("ticket", "")
-    rec = {"schemaVersion": "2.0", "kind": "pr-record", "ticket": ticket, "testedTree": tree,
+    rel = f"{RESULTS_DIR}/{ticket}.json"
+    # The code that was tested, without any earlier copy of this record (a second commit for the same
+    # ticket carries the previous one in its tree).
+    tested = changed.tree_without(root, tree, [rel]) or tree
+    rec = {"schemaVersion": "2.0", "kind": "pr-record", "ticket": ticket, "testedTree": tested,
            "recordedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
            "harnessCheck": {"overall": "PASS", "controls": [{"name": c["name"], "verdict": c["verdict"],
                                                              "metric": c.get("metric", "")} for c in controls]},
