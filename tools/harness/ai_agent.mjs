@@ -67,7 +67,11 @@ export const BROWSER_TOOLS = [
     { target: TARGET, checked: { type: "boolean" } }, ["target", "checked"]),
   tool("hover", "Move the mouse over an element.", { target: TARGET }, ["target"]),
   tool("expect_visible", "CHECK: the element is visible.", { target: TARGET }, ["target"]),
-  tool("expect_hidden", "CHECK: the element is not visible or not on the page.", { target: TARGET }, ["target"]),
+  tool("expect_hidden",
+    "CHECK: the element is not visible or not on the page. It also passes when the locator matches " +
+    "nothing at all, so a locator that is slightly wrong passes too. Never let it be the only evidence: " +
+    "pair it with a positive check, and prefer text or label locators (a listitem has no accessible name).",
+    { target: TARGET }, ["target"]),
   tool("expect_text", "CHECK: the element contains this text.",
     { target: TARGET, text: { type: "string" } }, ["target", "text"]),
   tool("expect_value", "CHECK: the input holds exactly this value.",
