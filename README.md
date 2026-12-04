@@ -115,6 +115,14 @@ not in git history. CI uploads `qa-evidence/` as an artifact — that is the dur
   not a control.** [.github/workflows/harness.yml](.github/workflows/harness.yml) runs the same check
   on every pull request; it only enforces once it is a required status check under branch protection.
 
+## AI-driven ticket test (separate, advisory)
+
+`harness ai-test <TICKET-ID>` has Claude plan the scenarios for one ticket and carry them out in a real
+browser through Playwright. The harness, not Claude, gives the verdict, from the checks Playwright ran;
+each passing scenario is saved as an ordinary Playwright test and kept only if it passes again with no
+AI. It is run by hand, once per ticket. **`harness check` does not call it and calls no AI.**
+See [docs/ai-test.md](docs/ai-test.md), including what is sent to the model provider.
+
 ## Layout
 
 ```
@@ -130,7 +138,10 @@ tools/harness/
   lint_ratchet.py            the optional lint control
   test_test_depth.py         self-test: every engine verdict, made real
   test_precommit.py          self-test: the hook flow, through real `git commit`
-  testkit.py                 fixtures shared by the two self-tests
+  testkit.py                 fixtures shared by the self-tests
+  ai_test.py                 `harness ai-test`: inputs, verdicts, saved tests, replay, report
+  ai_agent.mjs               the AI loop: Claude plans and drives Playwright; gives no verdict
+  test_ai_test.py            self-test: the AI never gives the verdict (no model, no browser)
 tools/gates/
   harness.py                 the four exit codes (0 verified, 1 violated, 2 cannot run, 3 incomplete)
   check_mutation_applicability.py   what "product source" is; the mutation-tool preflight

@@ -57,3 +57,20 @@ harness.snapshot.copy:
 
 # Per-command time limit. A command that runs past it is BLOCKED.
 harness.testDepth.timeoutMinutes: 90
+
+# ── AI-driven ticket test (`harness ai-test <TICKET-ID>`) — optional, never read by `harness check` ──
+# Claude plans and drives a real browser; the harness gives the verdict. See docs/ai-test.md.
+# The ticket, the code change and an outline of each page visited are SENT TO THE MODEL PROVIDER, so
+# allowedHosts must list only environments that hold synthetic data. Default: localhost only.
+# NEVER put an API key in this file. Use apiKeyCommand (a secret store), `ant auth login`, or your shell.
+harness.aiTest.baseUrl:
+harness.aiTest.allowedHosts: localhost,127.0.0.1
+harness.aiTest.ticketCommand:
+harness.aiTest.apiKeyCommand:
+harness.aiTest.playwrightDir: .
+harness.aiTest.storageState:
+harness.aiTest.startCommand:
+harness.aiTest.replayCommand: npx playwright test {spec}
+harness.aiTest.hints:
+harness.aiTest.maxScenarios: 6
+harness.aiTest.maxSteps: 30

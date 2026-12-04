@@ -34,6 +34,18 @@ DEFAULTS = {
     "harness.lint.baseline": "qa-lint-baseline.json",
     "harness.snapshot.link": "node_modules",
     "harness.testDepth.timeoutMinutes": "60",
+    # `harness ai-test` only. None of these is read by `harness check`.
+    "harness.aiTest.allowedHosts": "localhost,127.0.0.1",
+    "harness.aiTest.playwrightDir": ".",
+    "harness.aiTest.model": "claude-opus-5-5",
+    "harness.aiTest.effort": "medium",
+    "harness.aiTest.fallbacks": "default",
+    "harness.aiTest.maxScenarios": "6",
+    "harness.aiTest.maxSteps": "30",
+    "harness.aiTest.actionTimeoutMs": "8000",
+    "harness.aiTest.timeoutMinutes": "30",
+    "harness.aiTest.startTimeoutSeconds": "120",
+    "harness.aiTest.relativeUrls": "true",
 }
 
 # One command per control. Mutation is satisfied by either form: the engine falls back from
