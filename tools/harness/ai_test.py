@@ -246,7 +246,11 @@ def statement(a: dict, base_url: str, relative: bool) -> str:
     raise ValueError(f"no code for action {tool}")
 
 
-def spec_source(ticket: str, scn: dict, base_url: str, start_path: str, relative: bool, model: str) -> str:
+DEFAULT_IMPORT = "import { test, expect } from '@playwright/test';"
+
+
+def spec_source(ticket: str, scn: dict, base_url: str, start_path: str, relative: bool, model: str,
+                test_import: str = DEFAULT_IMPORT) -> str:
     """The scenario as a Playwright test: the steps that worked, in order. Steps that did not work
     were the AI finding its way and are left out; the replay proves the rest still stands alone."""
     start = urllib.parse.urljoin(base_url, start_path or "/")
@@ -258,7 +262,7 @@ def spec_source(ticket: str, scn: dict, base_url: str, start_path: str, relative
         "// steps and checks. Confirm they test what the ticket asks, and tighten any check that would",
         "// still pass if the feature were broken.",
         f"// Expected: {one_line(scn.get('expected', ''))}",
-        "import { test, expect } from '@playwright/test';",
+        test_import or DEFAULT_IMPORT,
         "",
         f"test({js(ticket + ' ' + scn['id'] + ': ' + one_line(scn['title']))}, async ({{ page }}) => {{",
         *[f"  {s}" for s in body],
@@ -436,8 +440,13 @@ def main(argv: list[str]) -> int:
     if not pw_dir.is_dir():
         return stop(f"harness.aiTest.playwrightDir ({get('playwrightDir')}) is not a folder in this project.")
     storage = get("storageState")
-    if storage and not (root / storage).is_file():
+    if storage and not (root / storage).is_file() and not get("prepareCommand"):
         return stop(f"harness.aiTest.storageState ({storage}) does not exist. Create the signed-in session first.")
+    seed_file = get("sessionStorageFile")
+    test_import = get("testImport") or DEFAULT_IMPORT
+    if "\n" in test_import or not test_import.startswith("import "):
+        return stop("harness.aiTest.testImport must be one import line, for example "
+                    "import { test, expect } from '../../src/fixtures/test';")
     spec_dir = (root / get("specDir")).resolve() if get("specDir") else pw_dir / "tests" / "ai"
     relative = get("relativeUrls").lower() != "false"
 
@@ -495,12 +504,32 @@ def main(argv: list[str]) -> int:
             return block(err)
 
     try:
+        prep = get("prepareCommand")
+        if prep and not args.plan_only:
+            # The project's own step before the AI starts, typically refreshing a saved sign-in.
+            say(f"harness ai-test: preparing ({prep})")
+            r, out = bash(prep, pw_dir, env, timeout_s)
+            (run_dir / "prepare.log").write_text(f"$ {prep}\n\n{out}\n[exit {r}]\n", encoding="utf-8")
+            if r != 0:
+                return block(f"harness.aiTest.prepareCommand failed (exit {r}) — see {rel(run_dir)}/prepare.log")
+        for name, path in (("storageState", storage), ("sessionStorageFile", seed_file)):
+            if path and not args.plan_only and not (root / path).is_file():
+                return block(f"harness.aiTest.{name} ({path}) does not exist. Create the signed-in session first.")
+        if seed_file and not args.plan_only:
+            try:
+                seed = json.loads((root / seed_file).read_text(encoding="utf-8"))
+                if not isinstance(seed, dict) or not all(isinstance(v, str) for v in seed.values()):
+                    raise ValueError("it must be a JSON object of string values")
+            except ValueError as exc:
+                return block(f"harness.aiTest.sessionStorageFile ({seed_file}) is not usable: {exc}")
+
         job = {"ticket": args.ticket, "ticketText": text, "changedFiles": files, "diffText": diff,
                "diffTruncated": truncated, "baseUrl": base_url, "startPath": get("startPath") or "/",
                "hints": get("hints"), "model": get("model"), "effort": get("effort"),
                "fallbacks": get("fallbacks"), "maxScenarios": max_scenarios, "maxSteps": max_steps,
                "actionTimeoutMs": action_ms, "headless": not args.headed, "planOnly": args.plan_only,
                "storageState": (root / storage).as_posix() if storage else "",
+               "sessionStorageFile": (root / seed_file).as_posix() if seed_file else "",
                "moduleDirs": [pw_dir.as_posix(), root.as_posix()], "outDir": run_dir.as_posix()}
         job_path = run_dir / "job.json"
         job_path.write_text(json.dumps(job, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -538,7 +567,8 @@ def main(argv: list[str]) -> int:
                 safe = re.sub(r"[^a-z0-9]+", "-", f"{args.ticket}-{scn['id']}".lower()).strip("-")
                 spec = spec_dir / f"{safe}.ai.spec.ts"
                 spec.parent.mkdir(parents=True, exist_ok=True)
-                spec.write_text(spec_source(args.ticket, scn, base_url, job["startPath"], relative, get("model")),
+                spec.write_text(spec_source(args.ticket, scn, base_url, job["startPath"], relative, get("model"),
+                                            test_import),
                                 encoding="utf-8", newline="\n")
                 try:
                     target = spec.relative_to(pw_dir).as_posix()

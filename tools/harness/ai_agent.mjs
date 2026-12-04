@@ -278,6 +278,9 @@ export async function makeBrowser(job) {
     throw new Blocked("Playwright is not installed in this project (looked for @playwright/test and playwright).");
   }
   const timeout = job.actionTimeoutMs;
+  // Apps that keep their sign-in in sessionStorage: Playwright's storageState does not carry it, so
+  // it is written into every page before the app's own scripts run.
+  const seed = job.sessionStorageFile ? JSON.parse(fs.readFileSync(job.sessionStorageFile, "utf8")) : null;
   const browser = await pw.chromium.launch({ headless: job.headless });
   let context = null;
   let page = null;
@@ -313,6 +316,11 @@ export async function makeBrowser(job) {
       context = await browser.newContext({ baseURL: job.baseUrl, storageState: job.storageState || undefined });
       context.setDefaultTimeout(timeout);
       page = await context.newPage();
+      if (seed) {
+        await page.addInitScript((s) => {
+          for (const [k, v] of Object.entries(s)) sessionStorage.setItem(k, v);
+        }, seed);
+      }
     },
     async act(name, i) {
       switch (name) {

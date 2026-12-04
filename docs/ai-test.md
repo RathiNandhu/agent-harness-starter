@@ -69,7 +69,10 @@ harness.aiTest.startCommand: npm run dev
 Every key is described in [qa.config.schema.json](../qa.config.schema.json).
 
 **Signing in.** Give the browser a saved session (`storageState`) made by the project's own login
-setup. Claude is never given a password.
+setup. Claude is never given a password. If the app keeps its sign-in in sessionStorage, also set
+`sessionStorageFile` (Playwright's storageState does not carry sessionStorage). `prepareCommand` can
+refresh the saved session before each run, and `testImport` makes saved tests use the project's own
+fixtures, so they sign in the same way the rest of the suite does.
 
 **The ticket.** This kit knows nothing about any tracker. `ticketCommand` is the project's own command
 that prints the ticket and its acceptance criteria; or pass `--ticket-file`.
@@ -99,6 +102,6 @@ model provider. Therefore:
 
 ## Self-test
 
-`harness selftest` runs `tools/harness/test_ai_test.py`: 22 cases that hand the real judging code a
+`harness selftest` runs `tools/harness/test_ai_test.py`: 27 cases that hand the real judging code a
 record of what an AI "did" and assert the verdict, with no model call and no browser. The agent-loop
 cases need `node`.

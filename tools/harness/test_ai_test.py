@@ -286,6 +286,32 @@ case("--plan-only: the plan is written, nothing is tested, and the report says s
      and "Nothing was tested" in report(r) and "PLAN-ONLY" in report(r) else "plan-only claimed more than a plan")
 
 
+# ── project hooks: prepareCommand, sessionStorageFile, testImport ────────────────────────────────────
+case("prepareCommand fails (for example the sign-in could not be refreshed): BLOCKED, the agent never runs",
+     with_result(agent_result(scn("S1", "pass", STEPS_OK)), cfg={"harness.aiTest.prepareCommand": "exit 4"}), 2,
+     lambda r, o: None if not agent_ran(r) and "prepareCommand failed (exit 4)" in report(r) else "ran after a failed prepare")
+
+case("sessionStorageFile is missing: BLOCKED — a signed-out browser would test the login page",
+     with_result(agent_result(scn("S1", "pass", STEPS_OK)), cfg={"harness.aiTest.sessionStorageFile": "auth/none.json"}), 2,
+     lambda r, o: None if not agent_ran(r) and "does not exist" in report(r) else "ran without the session")
+
+case("sessionStorageFile that is not a JSON object of strings: BLOCKED",
+     lambda: (lambda root: (root, (tk.put(root, "auth/s.json", '{"a": 1}'),
+                                   run(root, agent_result(scn("S1", "pass", STEPS_OK))))[1]))(
+         sandbox(**{"harness.aiTest.sessionStorageFile": "auth/s.json"})), 2,
+     lambda r, o: None if not agent_ran(r) and "is not usable" in report(r) else "accepted a bad session file")
+
+case("testImport: the saved test imports the project's own fixtures",
+     with_result(agent_result(scn("S1", "pass", STEPS_OK)),
+                 cfg={"harness.aiTest.testImport": "import { test, expect } from '../../src/fixtures/test';"}), 0,
+     lambda r, o: None if "from '../../src/fixtures/test';" in (r / "tests/ai/t-1-s1.ai.spec.ts").read_text(encoding="utf-8")
+     else "the configured import was not used")
+
+case("testImport that is not an import line: refused before anything runs",
+     with_result(agent_result(scn("S1", "pass", STEPS_OK)), cfg={"harness.aiTest.testImport": "require('x')"}), 2,
+     lambda r, o: None if not agent_ran(r) and "must be one import line" in o else "accepted a bad import")
+
+
 # ── the saved test's code ────────────────────────────────────────────────────────────────────────────
 def codegen() -> None:
     got = [
