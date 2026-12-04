@@ -402,6 +402,79 @@ case("commit hook: HARNESS_AI_SKIP=1 lets the commit through, recorded as SKIPPE
      **{"harness.aiTest.onCommit": "true"})
 
 
+# ── the result record travels with the commit ────────────────────────────────────────────────────────
+HOOKS = (tk.KIT / ".githooks").as_posix()
+
+
+def real_commit(root: Path, *args: str, **env: str):
+    (root / "marks").mkdir(exist_ok=True)
+    extra = {"HARNESS_CLAUDE": f'{tk.PY} "{(root / "tools/fake_claude.py").as_posix()}"',
+             "FAKE_MARKS": (root / "marks/claude.jsonl").as_posix()}
+    extra.update(env)
+    return tk.git(root, "-c", f"core.hooksPath={HOOKS}", "commit", "-q", "-m", "T-1 change", *args,
+                  env=tk.env_for(root, **extra))
+
+
+def tree_without_record(root: Path, rev: str = "HEAD") -> str:
+    idx = root / "marks" / "tmp.index"
+    env = dict(tk.env_for(root), GIT_INDEX_FILE=str(idx))
+    tk.git(root, "read-tree", rev, env=env, check=True)
+    tk.git(root, "rm", "-q", "--cached", "--ignore-unmatch", "qa-results/T-1.json", env=env, check=True)
+    out = tk.git(root, "write-tree", env=env, check=True).stdout.strip()
+    idx.unlink()
+    return out
+
+
+def record_in_commit(root, args=(), **env):
+    ready_branch(root)
+    if "-a" in args:
+        tk.git(root, "reset", "-q", "--", "src/a.ts", check=True)   # unstaged: only -a brings it in
+    p = real_commit(root, *args, **env)
+    shown = tk.git(root, "show", "HEAD:qa-results/T-1.json")
+    if p.returncode != 0 or shown.returncode != 0:
+        return p.returncode, p.stdout + p.stderr, ("the commit did not go through with the record in it: "
+                                                   + " | ".join((p.stdout + p.stderr).strip().splitlines()[-6:]))
+    rec = json.loads(shown.stdout)
+    files = tk.git(root, "show", "--name-only", "--format=", "HEAD").stdout.split()
+    wrong = None
+    if rec.get("testedTree") != tree_without_record(root):
+        wrong = "testedTree is not the committed code"
+    elif [a["ac"] for a in rec["aiTest"]["acs"]] != ["AC1", "AC2"] or rec["overall"] != "PASS":
+        wrong = f"record contents: {rec}"
+    elif "saves" in shown.stdout or "refuses" in shown.stdout:
+        wrong = "test titles or criterion text leaked into the record"
+    elif "src/a.ts" not in files:
+        wrong = f"the code change is not in the commit: {files}"
+    return p.returncode, p.stdout + p.stderr, wrong
+
+
+case("real `git commit`: the AI test passes and the result record is added to that same commit, bound to its code",
+     lambda root: record_in_commit(root), 0, **{"harness.aiTest.onCommit": "true"})
+case("real `git commit -a` (temporary index): the record is in the commit too",
+     lambda root: record_in_commit(root, ("-a",)), 0, **{"harness.aiTest.onCommit": "true"})
+
+
+def manual_check_stages_nothing(root):
+    ready_branch(root)
+    rc, out = hook(root)            # precommit.py run by hand: HARNESS_IN_HOOK is not set
+    staged = tk.git(root, "diff", "--cached", "--name-only").stdout.split()
+    return rc, out, None if "qa-results/T-1.json" not in staged else "a manual check staged the record"
+
+
+case("a manual `harness check` never stages the record", manual_check_stages_nothing, 0,
+     **{"harness.aiTest.onCommit": "true"})
+
+
+def no_record_on_fail(root):
+    ready_branch(root)
+    p = real_commit(root, **results_env(OK1, ("[AC2] refuses empty", "ai/t-1/ac2.spec.ts", "failed")))
+    return p.returncode, p.stdout + p.stderr, None if not (root / "qa-results/T-1.json").exists() else "wrote a record for a failure"
+
+
+case("the AI test fails: the commit is refused and no record is written", no_record_on_fail, 1,
+     **{"harness.aiTest.onCommit": "true"})
+
+
 # ── parsing ──────────────────────────────────────────────────────────────────────────────────────────
 def parsing() -> None:
     root = Path(os.environ.get("TEMP", "/tmp")) / "ai-test-parse.md"

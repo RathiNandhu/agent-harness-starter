@@ -397,6 +397,11 @@ def main(argv: list[str]) -> int:
     cfg = config.load(cfg_path)
     get = lambda key: cfg.get(f"harness.aiTest.{key}", "")  # noqa: E731
 
+    if args.hook and os.environ.get("HARNESS_HOOK_INDEX"):
+        # The commit's own index (a temporary one for `git commit -a`): this process's git calls read it,
+        # so "what is in this commit" is answered for the commit being made. Tools started from here
+        # get clean_env(), which drops it again.
+        os.environ["GIT_INDEX_FILE"] = os.environ["HARNESS_HOOK_INDEX"]
     ticket = args.ticket
     if args.hook and not ticket:
         pattern = get("ticketPattern")

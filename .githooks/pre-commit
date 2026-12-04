@@ -12,6 +12,9 @@
 # UNINSTALL:                               git config --unset core.hooksPath
 # SKIP, RECORDED (merge/rebase commits):   HARNESS_SKIP=1 git commit ...
 set -uo pipefail
+# Tells the harness it is running inside a real commit, so it may add the result record to that commit.
+# A manual `harness check` never sets this, and never stages anything.
+export HARNESS_IN_HOOK=1
 
 root="$(git rev-parse --show-toplevel 2>/dev/null)" || {
   echo "pre-commit: not inside a git repository, so the harness could not run. Not a pass." >&2

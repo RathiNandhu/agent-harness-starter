@@ -33,6 +33,7 @@ USAGE
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 import os
 import shutil
 import stat
@@ -149,20 +150,23 @@ def finish(root: Path, rec: dict) -> int:
     return engine.exit_code(overall)
 
 
-def ai_on_commit(root: Path) -> dict:
-    """Run `harness ai-test --hook` and turn its result into one more control row."""
+def ai_on_commit(root: Path) -> tuple[dict, dict]:
+    """Run `harness ai-test --hook`. (one more control row, the ai-test result or {})."""
     row = {"name": "ai-test", "verdict": "BLOCKED", "metric": "", "detail": "", "evidencePath": ""}
     if os.environ.get("HARNESS_AI_SKIP", "").strip() == "1":
         row.update(verdict="SKIPPED", detail="HARNESS_AI_SKIP=1 was set: the AI ticket test did not run. Not a pass.")
-        return row
+        return row, {}
     started = time.time() - 1
     print("harness: script controls passed — AI ticket test (Claude Code + Playwright agents)", flush=True)
+    # `git commit -a` / `git commit <paths>` build a temporary index: the AI step must read the same one
+    # to see what this commit contains, but must not hand it to the tools it runs (clean_env drops it).
+    hook_index = os.environ.get("GIT_INDEX_FILE", "")
     rc = subprocess.run([sys.executable, str(KIT / "tools" / "harness" / "ai_test.py"), "--hook"], cwd=root,
-                        env=changed.clean_env()).returncode
+                        env=changed.clean_env({"HARNESS_HOOK_INDEX": hook_index} if hook_index else None)).returncode
     runs = [p for p in (root / evidence.EVIDENCE_DIR / "ai-test").glob("*/*/result.json") if p.stat().st_mtime >= started]
     if not runs:
         row["detail"] = f"ai-test exit {rc} and left no result (no ticket id in the branch, or it could not start)"
-        return row
+        return row, {}
     latest = max(runs, key=lambda p: p.stat().st_mtime)
     res = json.loads(latest.read_text(encoding="utf-8"))
     acs = res.get("acs", [])
@@ -170,7 +174,37 @@ def ai_on_commit(root: Path) -> dict:
                metric=f"{sum(1 for a in acs if a['verdict'] == 'PASS')}/{len(acs)} acceptance criteria passed" if acs else "",
                detail=res.get("reason") or "; ".join(res.get("problems", [])[:2]),
                evidencePath=latest.parent.relative_to(root).as_posix() + "/report.md")
-    return row
+    return row, res
+
+
+RESULTS_DIR = "qa-results"
+
+
+def record_for_pr(root: Path, tree: str, controls: list[dict], res: dict) -> str:
+    """Write qa-results/<TICKET>.json and stage it INTO THIS COMMIT. Only inside the real hook
+    (HARNESS_IN_HOOK=1, set by .githooks/pre-commit): a manual `harness check` never stages anything.
+
+    The record names the staged tree as it was when the hook started (`testedTree`); the commit adds
+    only this file on top. It holds verdicts and the list of criteria and test files — no criterion
+    text, no notes, no screenshots — because it travels with the code. Returns a note for the log."""
+    ticket = res.get("ticket", "")
+    rec = {"schemaVersion": "2.0", "kind": "pr-record", "ticket": ticket, "testedTree": tree,
+           "recordedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+           "harnessCheck": {"overall": "PASS", "controls": [{"name": c["name"], "verdict": c["verdict"],
+                                                             "metric": c.get("metric", "")} for c in controls]},
+           "aiTest": {"overall": res.get("overall"), "by": "Claude Code + Playwright test agents",
+                      "testFolder": res.get("testFolder", ""), "specFiles": res.get("specFiles", []),
+                      "acs": [{"ac": a["ac"], "verdict": a["verdict"]} for a in res.get("acs", [])]},
+           "overall": "PASS"}
+    path = root / RESULTS_DIR / f"{ticket}.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8", newline="\n")
+    # changed.git keeps GIT_INDEX_FILE, so `git commit -a` / `git commit <paths>` (a temporary index)
+    # get the record too, not just .git/index.
+    added = changed.git(root, "add", "--", path.relative_to(root).as_posix())
+    if added.returncode != 0:
+        return f"the result record could not be staged: {added.stderr.strip()[:200]}"
+    return f"result record {RESULTS_DIR}/{ticket}.json added to this commit"
 
 
 def main(argv: list[str]) -> int:
@@ -251,8 +285,11 @@ def main(argv: list[str]) -> int:
     # switched it on (harness.aiTest.onCommit). It tests the working folder, not the snapshot, because
     # the app is built and the new tests are written there.
     if overall == "PASS" and cfg.get("harness.aiTest.onCommit", "false").lower() == "true":
-        controls.append(ai_on_commit(root))
+        row, res = ai_on_commit(root)
+        controls.append(row)
         overall = engine.worst([c["verdict"] for c in controls if c["verdict"] != "SKIPPED"])
+        if overall == "PASS" and row["verdict"] == "PASS" and os.environ.get("HARNESS_IN_HOOK") == "1":
+            print("harness: " + record_for_pr(root, tree, controls, res), flush=True)
     logs = sorted(run.rel(p) for p in out_dir.glob("*.log"))
     return finish(root, evidence.record(tree, "code-change", code, git_base, controls, overall, logs=logs))
 
