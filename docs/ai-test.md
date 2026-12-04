@@ -105,3 +105,29 @@ model provider. Therefore:
 `harness selftest` runs `tools/harness/test_ai_test.py`: 30 cases that hand the real judging code a
 record of what an AI "did" and assert the verdict, with no model call and no browser. The agent-loop
 cases need `node`.
+
+## Pull requests: record on the developer's machine, check in the pipeline
+
+```
+harness pr-record <TICKET-ID> --base origin/dev [--ticket-file ticket.txt]
+```
+
+Run on the ticket's branch with everything committed. It refuses if any product source or test file
+has uncommitted changes, then runs `harness check --base`, and only if that passes, `harness ai-test`.
+It writes `qa-results/<TICKET>.json` and `.md`: the commit the tests ran on, both verdicts, scenario
+titles and saved-test paths. No screenshots, page text, logs or ticket text go into it. Commit the
+record together with the saved tests, then raise the pull request.
+
+```
+harness pr-verify --ticket <TICKET-ID> --head <commit> --base origin/<destination>
+```
+
+The pipeline's check: no build, no model, no secrets. It reads the record from the commit under test
+and refuses it when it is missing, not PASS (SKIPPED for a change with no code), for a commit that is
+no longer on the branch, or when the branch's own commits since then changed anything other than the
+record and the saved tests. Commits that came from the destination branch are not counted, so a
+pipeline that tests a merge of the destination into the pull request still works.
+
+**The record is self-reported.** Binding it to a commit catches a stale record, not a forged one. What
+a pipeline can check for itself is the replay of the saved tests and a second, independent model run.
+Rebasing or squashing the branch after recording makes the record stale: run `pr-record` again.

@@ -7,6 +7,8 @@
 #   harness evidence [<tree>]      show the latest evidence (or the record for one staged tree)
 #   harness evidence --commit <tree>   stage that record so it goes into your next commit
 #   harness ai-test <TICKET-ID>    Claude tests one ticket in a real browser (advisory; not the gate)
+#   harness pr-record <TICKET-ID> --base <ref>   check, then ai-test; writes qa-results/ for the PR
+#   harness pr-verify --ticket <ID>   CI: the committed record belongs to this code and passed
 #   harness init                   create qa.config.yaml and .githooks/pre-commit in this project
 #   harness where                  show the kit folder, the project, and what is configured
 #   harness selftest               prove the harness can fail (runs its own fault-injection suites)
@@ -25,7 +27,7 @@ export HARNESS_HOME QA_HOME="$HARNESS_HOME"
 kit="$HARNESS_HOME/tools/harness"
 
 usage() {
-  sed -n '5,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '5,14p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 # NOT `command -v python3`: on stock Windows that finds the Microsoft Store stub. Run something.
@@ -46,7 +48,7 @@ case "$cmd" in
     cd "$HARNESS_HOME" || exit 2
     unset QA_PROJECT_ROOT HARNESS_PROJECT_ROOT HARNESS_SKIP
     rc=0
-    for suite in tools/gates/check_gates_test.py tools/harness/test_test_depth.py tools/harness/test_precommit.py tools/harness/test_ai_test.py; do
+    for suite in tools/gates/check_gates_test.py tools/harness/test_test_depth.py tools/harness/test_precommit.py tools/harness/test_ai_test.py tools/harness/test_pr_record.py; do
       if [ -f "$suite" ]; then
         "$PY" "$suite"; r=$?
         [ "$r" -gt "$rc" ] && rc=$r
@@ -76,6 +78,12 @@ case "$cmd" in
     ;;
   ai-test)
     exec "$PY" "$kit/ai_test.py" "$@"
+    ;;
+  pr-record)
+    exec "$PY" "$kit/pr_record.py" "$@"
+    ;;
+  pr-verify)
+    exec "$PY" "$kit/pr_record.py" verify "$@"
     ;;
   where)
     echo "kit (HARNESS_HOME):             $HARNESS_HOME"
