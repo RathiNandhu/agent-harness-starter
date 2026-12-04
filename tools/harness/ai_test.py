@@ -412,6 +412,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--base", help="send only what this branch has COMMITTED since its merge-base with this ref "
                          "(default: the uncommitted changes against HEAD)")
     ap.add_argument("--plan-only", action="store_true", help="write the plan and stop; no browser, nothing tested")
+    ap.add_argument("--skip-without-code", action="store_true",
+                    help="CI: when the change has no product source or test files, record SKIPPED and exit 0 "
+                         "without calling the model")
     ap.add_argument("--headed", action="store_true", help="show the browser window")
     args = ap.parse_args(argv)
     if not TICKET_RE.match(args.ticket):
@@ -456,17 +459,32 @@ def main(argv: list[str]) -> int:
     relative = get("relativeUrls").lower() != "false"
 
     env = changed.clean_env({"HARNESS_PROJECT_ROOT": root.as_posix(), "QA_PROJECT_ROOT": root.as_posix()})
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = evidence.folder(root) / "ai-test" / args.ticket / stamp
+    rel = lambda p: Path(p).resolve().relative_to(root.resolve()).as_posix()  # noqa: E731
+
+    # Checked before the ticket is fetched: a change with no code needs neither the tracker nor the model.
+    files, diff, truncated, compared = code_change(root, args.base)
+    if args.skip_without_code and not files:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        rec = {"schemaVersion": "1.0", "kind": "ai-test", "ticket": args.ticket, "comparedWith": compared,
+               "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"), "overall": "SKIPPED",
+               "reason": "the change has no product source or test files, so there was nothing for the AI to test"}
+        (run_dir / "result.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+        text_out = (f"# AI test — {args.ticket}\n\nOverall: **SKIPPED**\n\n- Code change compared with: {compared}\n\n"
+                    f"Reason: {rec['reason']}. SKIPPED is not a pass: nothing was measured.\n")
+        (run_dir / "report.md").write_text(text_out, encoding="utf-8")
+        (run_dir.parent.parent / "latest.md").write_text(text_out, encoding="utf-8")
+        say(text_out)
+        say(f"harness ai-test: SKIPPED — evidence: {rel(run_dir)}/report.md")
+        return 0
+
     text, err = ticket_text(root, cfg, args.ticket, args.ticket_file, env)
     if text is None:
         return stop(err)
-
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = evidence.folder(root) / "ai-test" / args.ticket / stamp
     run_dir.mkdir(parents=True, exist_ok=True)
-    rel = lambda p: Path(p).resolve().relative_to(root.resolve()).as_posix()  # noqa: E731
     (run_dir / "ticket.txt").write_text(text + "\n", encoding="utf-8")
 
-    files, diff, truncated, compared = code_change(root, args.base)
     rec = {"schemaVersion": "1.0", "kind": "ai-test", "ticket": args.ticket, "baseUrl": base_url,
            "model": get("model"), "comparedWith": compared, "changedFiles": files,
            "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),

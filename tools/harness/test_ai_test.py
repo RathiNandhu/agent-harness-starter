@@ -334,6 +334,27 @@ def base_sends_only_commits() -> None:
 base_sends_only_commits()
 
 
+def skip_without_code(with_code: bool):
+    def build():
+        root = sandbox()
+        tk.git(root, "checkout", "-q", "-b", "ticket", check=True)
+        tk.stage(root, "src/feature.ts" if with_code else "docs/notes.md", "export const f = 1;\n")
+        tk.git(root, "commit", "-q", "-m", "work", check=True)
+        return root, run(root, agent_result(scn("S1", "pass", STEPS_OK)), "--base", "base", "--skip-without-code",
+                         ticket_file=False)
+    return build
+
+
+case("--skip-without-code on a docs-only change: SKIPPED (exit 0), no ticket fetched, no model called",
+     skip_without_code(False), 0,
+     lambda r, o: None if not agent_ran(r) and "Overall: **SKIPPED**" in report(r) and "not a pass" in report(r)
+     else "ran, or did not record the skip")
+
+case("--skip-without-code on a code change: it still runs (here: refused for want of a ticket, never skipped)",
+     skip_without_code(True), 2,
+     lambda r, o: None if "no ticket" in o and "SKIPPED" not in o else "skipped a real code change")
+
+
 # ── the saved test's code ────────────────────────────────────────────────────────────────────────────
 def codegen() -> None:
     got = [
