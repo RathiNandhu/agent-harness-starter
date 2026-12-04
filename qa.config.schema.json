@@ -197,6 +197,19 @@
     "harness.mutation.nothingToMutatePattern": {
       "type": "string",
       "description": "Opt-in. A regex that the mutation tool's own log must match for a change with ZERO mutants to be SKIPPED instead of BLOCKED (for example a template- or text-only change). Applies only to a changedCommand run that exited 0. Stryker: Instrumented [1-9]\\d* source file\\(s\\) with 0 mutant\\(s\\)"
+    },
+    "harness.secondModel.provider": {
+      "type": "string",
+      "description": "Pipeline only. The second, non-Claude model that tests the same acceptance criteria (harness second-model). Empty: the step reports BLOCKED/SKIPPED, never a pass. 'scripted' is a stand-in that never counts. A Claude model is refused."
+    },
+    "harness.secondModel.model": {
+      "type": "string",
+      "description": "The model id for the provider's adapter."
+    },
+    "harness.secondModel.maxTurns": {
+      "type": "string",
+      "default": "60",
+      "description": "Most model turns per phase (plan, write)."
     }
   }
 }
