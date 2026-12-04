@@ -27,6 +27,9 @@ harness.mutation.changedCommand: npx --no stryker run --mutate {changedFiles}
 harness.mutation.testOnlyCommand: npx --no stryker run
 harness.mutation.report: reports/mutation/mutation.json
 harness.mutation.threshold: 60
+# Optional: a change with nothing to mutate (only template or text) is SKIPPED, not BLOCKED, when the
+# tool's own log confirms it found the changed files and made zero mutants. Stryker:
+# harness.mutation.nothingToMutatePattern: Instrumented [1-9]\d* source file\(s\) with 0 mutant\(s\)
 harness.mutation.supportFiles: stryker.config.json
 
 # ── Property-based ──────────────────────────────────────────────────────────────────────────────────

@@ -193,6 +193,10 @@
       "type": "string",
       "default": "30",
       "description": "Time limit for each Claude Code step."
+    },
+    "harness.mutation.nothingToMutatePattern": {
+      "type": "string",
+      "description": "Opt-in. A regex that the mutation tool's own log must match for a change with ZERO mutants to be SKIPPED instead of BLOCKED (for example a template- or text-only change). Applies only to a changedCommand run that exited 0. Stryker: Instrumented [1-9]\\d* source file\\(s\\) with 0 mutant\\(s\\)"
     }
   }
 }

@@ -78,7 +78,10 @@ UNDETECTED = {"Survived", "NoCoverage"}
 # Allow a little filesystem clock slack when deciding whether a report was written by THIS run.
 FRESHNESS_SLACK_S = 2.0
 
-ORDER = {"FAIL": 3, "BLOCKED": 2, "PASS": 0}
+# SKIPPED ranks below PASS: a control that measured nothing never makes the overall worse, and
+# never makes it a pass on its own either (worst() of only SKIPPED is SKIPPED, not PASS).
+ORDER = {"FAIL": 3, "BLOCKED": 2, "PASS": 0, "SKIPPED": -1}
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def worst(verdicts: list[str]) -> str:
@@ -211,6 +214,10 @@ def tail(log_path: Path, n: int = 1) -> str:
 
 
 # ── mutation ─────────────────────────────────────────────────────────────────────────────────────────
+def template_used(cfg: dict[str, str]) -> bool:
+    return bool(cfg.get("harness.mutation.changedCommand", ""))
+
+
 def mutation(run: Run, source: list[str], tests: list[str]) -> dict:
     name = "mutation"
     cfg = run.cfg
@@ -274,6 +281,20 @@ def mutation(run: Run, source: list[str], tests: list[str]) -> dict:
                 survivors.append(f"{path}:{line} {m.get('mutatorName', '?')} ({status})")
     total = detected + undetected
     if total == 0:
+        # A change with nothing to mutate (only template or text, for example) is SKIPPED — but only when
+        # the project opted in, the run was scoped to the changed files, the tool exited cleanly, and its
+        # own log confirms it found the files and made zero mutants. Anything else is BLOCKED: a mutation
+        # run that mutated nothing because of a wrong path or config must never pass quietly.
+        pattern = cfg.get("harness.mutation.nothingToMutatePattern", "")
+        if pattern and source and template_used(cfg) and rc == 0:
+            try:
+                confirmed = re.search(pattern, log.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, re.error):
+                confirmed = None
+            if confirmed:
+                return control(name, "SKIPPED", f"the changed code has nothing the mutation tool can change "
+                               f"({scope_note}; tool: \"{ANSI.sub('', confirmed.group(0)).strip()}\") — not a pass; "
+                               "the other controls and the AI ticket test decide", "0 mutants", kept)
         return control(name, "BLOCKED", f"zero valid mutants in the report ({scope_note}) — nothing "
                        "was measured", evidence=kept)
     score = 100.0 * detected / total

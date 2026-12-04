@@ -108,6 +108,20 @@ case("a STALE report from an earlier run is BLOCKED, never read",
 case("no report at all is BLOCKED", cfg(**{"harness.mutation.changedCommand": NONE}), 2, "no report at")
 case("zero valid mutants is BLOCKED, not 100%",
      cfg(**{"harness.mutation.changedCommand": f"{tk.FAKE_CMD} mutation 0 0"}), 2, "zero valid mutants")
+ZERO_SAID = f'{tk.FAKE_CMD} mutation 0 0 && echo "Instrumented 1 source file(s) with 0 mutant(s)"'
+NOTHING = r"Instrumented [1-9]\d* source file\(s\) with 0 mutant\(s\)"
+case("nothing to mutate, confirmed by the tool, and opted in: mutation SKIPPED, the run still PASSES on the others",
+     cfg(**{"harness.mutation.changedCommand": ZERO_SAID, "harness.mutation.nothingToMutatePattern": NOTHING}),
+     0, "nothing the mutation tool can change", after=expect_control("mutation", "SKIPPED"))
+case("zero mutants but the tool does NOT confirm it found the files: still BLOCKED",
+     cfg(**{"harness.mutation.changedCommand": f'{tk.FAKE_CMD} mutation 0 0 && echo "Found 0 of 40 file(s)"',
+            "harness.mutation.nothingToMutatePattern": NOTHING}), 2, "zero valid mutants")
+case("zero mutants on a FULL run (no changedCommand): still BLOCKED even when opted in",
+     cfg(**{"harness.mutation.changedCommand": "", "harness.mutation.command": ZERO_SAID,
+            "harness.mutation.nothingToMutatePattern": NOTHING}), 2, "zero valid mutants")
+case("zero mutants and the tool exited non-zero: still BLOCKED",
+     cfg(**{"harness.mutation.changedCommand": ZERO_SAID + " && exit 3",
+            "harness.mutation.nothingToMutatePattern": NOTHING}), 2, "zero valid mutants")
 case("a malformed mutation report is BLOCKED, not a crash",
      cfg(**{"harness.mutation.changedCommand": f"{tk.FAKE_CMD} badjson"}), 2, "not a mutation-testing-report")
 case("a non-numeric threshold is BLOCKED", cfg(**{"harness.mutation.threshold": "high"}), 2, "not a number")
