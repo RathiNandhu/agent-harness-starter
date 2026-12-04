@@ -102,6 +102,6 @@ model provider. Therefore:
 
 ## Self-test
 
-`harness selftest` runs `tools/harness/test_ai_test.py`: 27 cases that hand the real judging code a
+`harness selftest` runs `tools/harness/test_ai_test.py`: 28 cases that hand the real judging code a
 record of what an AI "did" and assert the verdict, with no model call and no browser. The agent-loop
 cases need `node`.

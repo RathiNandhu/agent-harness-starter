@@ -109,21 +109,25 @@ def ticket_text(root: Path, cfg: dict[str, str], ticket: str, ticket_file: str |
 
 
 def code_change(root: Path, base: str | None) -> tuple[list[str], str, bool, str]:
-    """(changed code files, diff text, truncated?, what it was compared with)."""
-    ref, label = "HEAD", "HEAD (uncommitted changes)"
+    """(changed code files, diff text, truncated?, what it was compared with).
+
+    No base: the uncommitted changes (working tree against HEAD). With --base: only what is COMMITTED
+    on this branch since the merge-base. Uncommitted edits are left out then, so unrelated local work
+    is never sent to the model as part of the ticket's change."""
+    refs, label = ["HEAD"], "HEAD (uncommitted changes)"
     if base:
         mb = changed.git(root, "merge-base", base, "HEAD")
         if mb.returncode != 0:
             return [], "", False, f"{base} (not found: the plan uses the ticket alone)"
-        ref, label = mb.stdout.strip(), f"{base} (merge-base {mb.stdout.strip()[:12]})"
-    names = changed.git(root, "diff", "--name-only", "--diff-filter=ACMR", ref)
+        refs, label = [mb.stdout.strip(), "HEAD"], f"{base} (commits since merge-base {mb.stdout.strip()[:12]})"
+    names = changed.git(root, "diff", "--name-only", "--diff-filter=ACMR", *refs)
     if names.returncode != 0:
         return [], "", False, f"{label} (git diff failed: the plan uses the ticket alone)"
     source, tests = changed.classify([n for n in names.stdout.splitlines() if n.strip()])
     files = source + tests
     if not files:
         return [], "", False, label
-    diff = changed.git(root, "diff", ref, "--", *files).stdout
+    diff = changed.git(root, "diff", *refs, "--", *files).stdout
     return files, diff[:DIFF_LIMIT], len(diff) > DIFF_LIMIT, label
 
 
@@ -405,7 +409,8 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="harness ai-test", description="Claude tests one ticket through a real browser.")
     ap.add_argument("ticket")
     ap.add_argument("--ticket-file", help="a file holding the ticket text and acceptance criteria")
-    ap.add_argument("--base", help="compare the code with this ref (default: uncommitted changes against HEAD)")
+    ap.add_argument("--base", help="send only what this branch has COMMITTED since its merge-base with this ref "
+                         "(default: the uncommitted changes against HEAD)")
     ap.add_argument("--plan-only", action="store_true", help="write the plan and stop; no browser, nothing tested")
     ap.add_argument("--headed", action="store_true", help="show the browser window")
     args = ap.parse_args(argv)

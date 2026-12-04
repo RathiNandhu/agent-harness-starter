@@ -312,6 +312,28 @@ case("testImport that is not an import line: refused before anything runs",
      lambda r, o: None if not agent_ran(r) and "must be one import line" in o else "accepted a bad import")
 
 
+def base_sends_only_commits() -> None:
+    root = sandbox()
+    try:
+        tk.git(root, "checkout", "-q", "-b", "ticket", check=True)
+        tk.stage(root, "src/feature.ts", "export const feature = 1;\n")
+        tk.git(root, "commit", "-q", "-m", "ticket work", check=True)
+        tk.put(root, "src/unrelated.ts", "export const local = 'not part of the ticket';\n")
+        tk.git(root, "add", "-N", "src/unrelated.ts", check=True)
+        tk.put(root, "src/a.ts", "export const a = 99; // uncommitted local edit\n")
+        with_base = ai_test.code_change(root, "base")
+        without = ai_test.code_change(root, None)
+        ok = (with_base[0] == ["src/feature.ts"] and "unrelated" not in with_base[1] and "a = 99" not in with_base[1]
+              and "src/a.ts" in without[0])
+        results.add("--base sends only what the branch committed; unrelated uncommitted edits stay on the machine", ok,
+                    f"with --base {with_base[0]}, without {without[0]}")
+    finally:
+        tk.cleanup(root)
+
+
+base_sends_only_commits()
+
+
 # ── the saved test's code ────────────────────────────────────────────────────────────────────────────
 def codegen() -> None:
     got = [
